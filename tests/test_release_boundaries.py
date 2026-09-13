@@ -18,6 +18,8 @@ from app.services.tool_queue import ToolQueueWorker
 
 
 class ReleaseBoundaryTests(unittest.TestCase):
+    DEFAULT_DEVELOPMENT_DATABASE = "mysql+pymysql://mindbridge:mindbridge@127.0.0.1:3306/mindbridge?charset=utf8mb4"
+
     def test_password_hash_is_salted_and_verifiable(self):
         first = hash_password("correct horse battery staple")
         second = hash_password("correct horse battery staple")
@@ -33,7 +35,11 @@ class ReleaseBoundaryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             settings.validate_runtime()
 
-        settings = Settings(app_env="production", demo_users_enabled=False)
+        settings = Settings(
+            app_env="production",
+            demo_users_enabled=False,
+            database_url=self.DEFAULT_DEVELOPMENT_DATABASE,
+        )
         with self.assertRaises(ValueError):
             settings.validate_runtime()
 
