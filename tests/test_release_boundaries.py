@@ -1,0 +1,99 @@
+import unittest
+from types import SimpleNamespace
+from datetime import datetime, timezone
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.core.config import Settings
+from app.core.enums import RiskCaseStatus
+from app.core.security import hash_password, verify_password
+from app.core.bootstrap import demo_users_enabled
+from app.core.database import Base
+from app.models.entities import ToolJob
+from app.core.enums import ToolJobKind, ToolJobStatus
+from app.services.knowledge import validate_knowledge_upload
+from app.services.tools import ensure_case_transition
+from app.services.tool_queue import ToolQueueWorker
+
+
+class ReleaseBoundaryTests(unittest.TestCase):
+    def test_password_hash_is_salted_and_verifiable(self):
+        first = hash_password("correct horse battery staple")
+        second = hash_password("correct horse battery staple")
+
+        self.assertNotEqual(first, second)
+        self.assertTrue(first.startswith("pbkdf2_sha256$"))
+        self.assertTrue(verify_password("correct horse battery staple", first))
+        self.assertFalse(verify_password("wrong", first))
+
+    def test_production_rejects_demo_defaults(self):
+        settings = Settings(app_env="production", demo_users_enabled=True)
+
+        with self.assertRaises(ValueError):
+            settings.validate_runtime()
+
+        settings = Settings(app_env="production", demo_users_enabled=False)
+        with self.assertRaises(ValueError):
+            settings.validate_runtime()
+
+    def test_demo_users_are_disabled_outside_development(self):
+        self.assertTrue(demo_users_enabled(Settings(app_env="development")))
+        self.assertTrue(demo_users_enabled(Settings(app_env="demo")))
+        self.assertFalse(demo_users_enabled(Settings(app_env="production", demo_users_enabled=False)))
+
+    def test_tool_jobs_have_report_kind_uniqueness_constraint(self):
+        constraints = ToolJob.__table__.constraints
+
+        self.assertTrue(
+            any(
+                getattr(constraint, "columns", None)
+                and {column.name for column in constraint.columns} == {"report_id", "kind"}
+                for constraint in constraints
+            )
+        )
+
+    def test_upload_validation_rejects_unsupported_and_oversized_files(self):
+        with self.assertRaises(ValueError):
+            validate_knowledge_upload("payload.exe", b"hello", max_bytes=100)
+
+        with self.assertRaises(ValueError):
+            validate_knowledge_upload("notes.md", b"x" * 101, max_bytes=100)
+
+        self.assertEqual(validate_knowledge_upload("notes.md", b"hello", max_bytes=100), "notes.md")
+
+    def test_risk_case_statuses_include_resolution(self):
+        self.assertEqual(RiskCaseStatus.RESOLVED.value, "RESOLVED")
+
+    def test_case_state_machine_rejects_backwards_transition(self):
+        ensure_case_transition(RiskCaseStatus.OPEN.value, RiskCaseStatus.ALERT_SENT.value)
+        ensure_case_transition(RiskCaseStatus.ALERT_SENT.value, RiskCaseStatus.ACKNOWLEDGED.value)
+        ensure_case_transition(RiskCaseStatus.ACKNOWLEDGED.value, RiskCaseStatus.RESOLVED.value)
+
+        with self.assertRaises(ValueError):
+            ensure_case_transition(RiskCaseStatus.RESOLVED.value, RiskCaseStatus.OPEN.value)
+
+    def test_pending_job_can_only_be_claimed_once(self):
+        engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine)()
+        try:
+            job = ToolJob(
+                report_id=1,
+                kind=ToolJobKind.EXCEL_REPORT.value,
+                status=ToolJobStatus.PENDING.value,
+                run_after=datetime.now(timezone.utc),
+            )
+            session.add(job)
+            session.commit()
+            worker = ToolQueueWorker.__new__(ToolQueueWorker)
+
+            self.assertTrue(worker._claim_job(session, job.id))
+            self.assertFalse(worker._claim_job(session, job.id))
+        finally:
+            session.close()
+            engine.dispose()
+
+
+if __name__ == "__main__":
+    unittest.main()
