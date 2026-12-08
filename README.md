@@ -4,8 +4,6 @@
 
 > 这是研究与演示项目，不是医疗诊断、危机干预或专业心理咨询服务。默认账号、数据库和邮件配置只适用于本地开发；生产部署必须关闭演示账号、替换所有默认凭据、使用 TLS，并由合规人员确定数据保留与人工处置流程。
 
-![MindBridge 学生端](app/static/assets/mindbridge-campus-companion.png)
-
 ## Windows 离线演示
 
 在仓库根目录使用 PowerShell。演示使用 SQLite、Mock AI 和本地 BM25，学生端与管理员端可通过首页进入。
@@ -31,7 +29,7 @@ $env:ALERT_EMAIL_DELIVERY_MODE = "log"
 - 架构与数据流：[docs/public-architecture.md](docs/public-architecture.md)
 - 安全与隐私边界：[docs/security-and-privacy.md](docs/security-and-privacy.md)
 - 本地配置模板：[.env.example](.env.example)
-- 测试：`python -m unittest discover -s tests`
+- 后端测试运行 `python -m unittest discover -s tests`，前端回归运行 `node --test tests/frontend.test.cjs`。
 
 ## 项目状态
 
@@ -440,7 +438,7 @@ curl -u admin:admin123 \
 
 ### 离线检索基准
 
-在内置 60 题、Top 4、SQLite 与纯 BM25 模式下，将原提交 `fb7013b` 与当前版本按同一来源标注重新计分。
+以下是首次检索重构的基准，对比 `fb7013b` 和 `3fe5548`。两版使用同一组 60 道内置题和来源标注，在 SQLite 与纯 BM25 模式下取 Top 4。
 
 | 指标 | 原版 | 重构后 |
 | --- | ---: | ---: |

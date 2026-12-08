@@ -3,16 +3,21 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 
-from starlette.concurrency import run_in_threadpool
+import httpx
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from app.agents.harness import MindBridgeAgentHarness
+from app.agents.harness import AgentHarnessOutcome, MindBridgeAgentHarness
 from app.core.config import Settings
 from app.core.enums import RiskLevel
 from app.models.entities import ChatSession, UserAccount
 from app.schemas.dtos import ChatRequest, ChatStreamEvent, StudentKnowledgeEvidenceResponse, StudentRunSummary
-from app.services.ai import AiClient
+from app.services.agent_models import AgentModelRegistry
+from app.services.ai import AiClient, AiServiceError
 from app.services.observability import student_run_view
 
 
@@ -20,13 +25,13 @@ logger = logging.getLogger(__name__)
 
 
 class ChatService:
-    def __init__(self, db: Session, settings: Settings, session_factory=None):
+    def __init__(self, db: Session, settings: Settings, session_factory: Callable[[], Session] | None = None):
         self.settings = settings
         self.session_factory = session_factory
-        self.ai = AiClient(settings)
+        self.ai = AiClient(AgentModelRegistry(settings).settings_for("ResponseAgent"))
         self.agent_harness = MindBridgeAgentHarness(db, settings)
 
-    def prepare(self, user: UserAccount, request: ChatRequest):
+    def prepare(self, user: UserAccount, request: ChatRequest) -> tuple[AgentHarnessOutcome, str]:
         outcome = self.agent_harness.run(user, request)
         # Load ORM fields while the preparation session is still open.
         session_id = outcome.session.public_id
@@ -34,10 +39,13 @@ class ChatService:
 
     async def stream_chat(self, user: UserAccount, request: ChatRequest):
         outcome, session_id = await run_in_threadpool(self.prepare, user, request)
-        async for chunk in self.stream_prepared(user, request, outcome, session_id):
-            yield chunk
+        async with aclosing(self.stream_prepared(user, request, outcome, session_id)) as stream:
+            async for chunk in stream:
+                yield chunk
 
-    async def stream_prepared(self, user: UserAccount | int, request: ChatRequest, outcome, session_id: str):
+    async def stream_prepared(
+        self, user: UserAccount | int, request: ChatRequest, outcome: AgentHarnessOutcome, session_id: str
+    ) -> AsyncIterator[str]:
         high_risk = outcome.risk_level == RiskLevel.HIGH.value
         run_view = student_run_view(outcome.trace_id, outcome.agent_steps, outcome.retrieved_knowledge)
         yield sse(
@@ -53,25 +61,35 @@ class ChatService:
                 ],
             ).model_dump(by_alias=True),
         )
-        assistant = []
-        if high_risk:
-            tokens = safety_response(request.message)
+        replay = getattr(outcome, "replayed_reply", None)
+        if replay is not None and not high_risk:
+            yield self._token_event(session_id, replay)
         else:
-            tokens = self.ai.stream(outcome.response_messages)
-        async for token in tokens:
-            assistant.append(token)
-            yield sse("token", ChatStreamEvent(type="token", sessionId=session_id, content=token).model_dump())
-        if assistant:
-            await run_in_threadpool(
-                self._save_reply,
-                user,
-                outcome.session,
-                "".join(assistant),
-                getattr(outcome, "turn_id", None),
-            )
+            assistant = []
+            tokens = safety_response(request.message) if high_risk else self.ai.stream(outcome.response_messages)
+            try:
+                async with aclosing(tokens):
+                    async for token in tokens:
+                        assistant.append(token)
+                        yield self._token_event(session_id, token)
+                content = "".join(assistant)
+                if not content.strip():
+                    raise AiServiceError("Provider returned an empty reply")
+                if replay is None:
+                    await run_in_threadpool(self._save_reply, user, outcome.session, content, getattr(outcome, "turn_id", None))
+            except (AiServiceError, httpx.HTTPError, ValueError, SQLAlchemyError) as exc:
+                logger.warning("Chat stream interrupted for session=%s (%s)", session_id, type(exc).__name__)
+                yield sse("error", ChatStreamEvent(
+                    type="error", sessionId=session_id, content="回复中断，请重试。"
+                ).model_dump())
+                return
         if not self.settings.tool_queue_enabled:
             await self._dispatch(outcome, session_id)
         yield sse("done", ChatStreamEvent(type="done", sessionId=session_id).model_dump())
+
+    @staticmethod
+    def _token_event(session_id: str, token: str) -> str:
+        return sse("token", ChatStreamEvent(type="token", sessionId=session_id, content=token).model_dump())
 
     def _save_reply(self, user, session, text, turn_id):
         if self.session_factory is None:

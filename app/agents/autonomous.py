@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.orm import Session
@@ -17,6 +18,7 @@ from app.agents.events import (
     TaskPriority,
 )
 from app.agents.registry import AgentCapability, AgentDecision, AgentProfile
+from app.agents.routing import turn_intent, turn_risk
 from app.core.config import Settings
 from app.core.enums import IntentType, RiskLevel
 from app.core.ports import ChatProvider, ShortTermMemory
@@ -25,11 +27,11 @@ from app.services.agent_models import AgentModelRegistry
 from app.services.ai import PromptTemplates, has_consult_signal, has_high_risk_signal
 from app.services.assessment import PsychologicalAssessmentService, hard_risk_assessment
 from app.services.knowledge import KnowledgeService
+from app.services.memory import compact_history_for_prompt
 
 if TYPE_CHECKING:
     from app.models.entities import ChatSession, UserAccount
     from app.services.knowledge import SearchResult
-    from app.services.memory import RedisShortTermMemoryStore
 
 
 GENERAL_TASK_WORDS = [
@@ -45,10 +47,35 @@ class AgentRuntimeServices:
     settings: Settings
     user: UserAccount
     session: ChatSession
-    ai: ChatProvider
     model_registry: AgentModelRegistry
     memory: ShortTermMemory
     private_memory: "AgentPrivateMemory"
+
+    @cached_property
+    def recent_history(self) -> list[AiMessage]:
+        from app.models.entities import ChatMessage
+
+        if self.session.id is None:
+            return []
+        history = self.memory.load_recent(self.session.public_id)
+        if history:
+            return history
+        rows = (
+            self.db.query(ChatMessage)
+            .filter_by(session_id=self.session.id)
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(self.settings.redis_memory_max_messages)
+            .all()
+        )
+        return self.memory.messages_from_rows(rows[::-1])
+
+    def prompt_context(self, current_input: str) -> tuple[list[AiMessage], str]:
+        history, brief = compact_history_for_prompt(self.recent_history, self.settings, current_input)
+        history.append(AiMessage(role="user", content=current_input))
+        limit = max(2, self.settings.chat_history_limit * 2)
+        if len(history) > limit:
+            history = ([history[0], *history[-(limit - 1):]] if history[0].role == "system" else history[-limit:])
+        return history, brief
 
 
 class AgentPrivateMemory:
@@ -128,7 +155,7 @@ class UnderstandingAgent(BaseAutonomousAgent):
         return AgentDecision(False, reason="task does not need understanding")
 
     def act(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
-        intent = IntentType.RISK if has_high_risk_signal(board.user_input) else self._classify(board.model_input, board)
+        intent = IntentType.RISK if has_high_risk_signal(board.user_input) else self._classify(board.model_input)
         confidence = 0.92 if intent == IntentType.RISK else 0.78
         payload = {
             "intent": intent.value,
@@ -156,7 +183,7 @@ class UnderstandingAgent(BaseAutonomousAgent):
             return True
         return bool(board.user_input and task.metadata.get("kind") in {"root", "understanding"})
 
-    def _classify(self, text: str, board: CollaborationBlackboard) -> IntentType:
+    def _classify(self, text: str) -> IntentType:
         lowered = text.lower()
         if has_high_risk_signal(lowered):
             return IntentType.RISK
@@ -164,17 +191,11 @@ class UnderstandingAgent(BaseAutonomousAgent):
             return IntentType.CHAT
         try:
             memory_context = "\n".join(item.content for item in self.private_memory()[-6:])
-            messages = [
-                *PromptTemplates.intent_prompt([], text),
-                AiMessage(role="system", content=f"{self.profile.system_prompt}\n私有记忆：\n{memory_context or '无'}"),
-            ]
-            label = self.client().complete(messages).upper()
-            if "RISK" in label:
-                return IntentType.RISK
-            if "CONSULT" in label:
-                return IntentType.CONSULT
-            if "CHAT" in label:
-                return IntentType.CHAT
+            messages = PromptTemplates.intent_prompt(self.services.recent_history[-4:], text)
+            messages.insert(1, AiMessage(
+                role="system", content=f"{self.profile.system_prompt}\n私有记忆：\n{memory_context or '无'}",
+            ))
+            return IntentType(self.client().complete(messages).strip().upper())
         except Exception:
             pass
         return IntentType.CONSULT if has_consult_signal(lowered) else IntentType.CHAT
@@ -225,7 +246,7 @@ class SafetyAgent(BaseAutonomousAgent):
     def _assess_risk(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
         assessment = hard_risk_assessment(board.user_input)
         if assessment is None:
-            assessment = PsychologicalAssessmentService(self.client()).assess(board.model_input, _context_history(board))
+            assessment = PsychologicalAssessmentService(self.client()).assess(board.model_input, self.services.recent_history[-6:])
         payload = {
             "risk": assessment.risk.value,
             "emotion": assessment.emotion.value,
@@ -264,7 +285,7 @@ class SafetyAgent(BaseAutonomousAgent):
         )
 
     def _review_response(self, task: AgentTask, board: CollaborationBlackboard, response: AgentArtifact) -> AgentTurnResult:
-        risk = _risk_level(board)
+        risk = turn_risk(board)
         messages = response.payload.get("messages", [])
         combined = "\n".join(getattr(message, "content", str(message)) for message in messages)
         approved = True
@@ -329,10 +350,10 @@ class ContextAgent(BaseAutonomousAgent):
             return AgentDecision(False, reason="context artifact already exists")
         if board.latest_artifact("risk") is None:
             return AgentDecision(False, reason="waiting for safety assessment")
-        risk = _risk_level(board)
+        risk = turn_risk(board)
         if risk == RiskLevel.HIGH:
             return AgentDecision(False, reason="high-risk response does not use external knowledge")
-        intent = _intent(board)
+        intent = turn_intent(board, risk)
         if AgentCapability.CONTEXT.value in task.required_capabilities:
             return AgentDecision(True, 0.86, "task explicitly asks for context")
         if risk == RiskLevel.MEDIUM or intent in {IntentType.CONSULT, IntentType.RISK}:
@@ -340,23 +361,19 @@ class ContextAgent(BaseAutonomousAgent):
         return AgentDecision(False, reason="context not necessary for current artifacts")
 
     def act(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
-        from app.services.memory import compact_history_for_prompt
         from app.services.skills import MindBridgeSkillLibrary
 
-        history = self._load_history()
-        compacted_history, deterministic_brief = compact_history_for_prompt(history, self.services.settings, board.model_input)
-        memory_brief = deterministic_brief
-        model_history = self._bounded_model_history([*compacted_history, AiMessage(role="user", content=board.model_input)])
-        intent = _intent(board)
-        risk = _risk_level(board)
+        model_history, memory_brief = self.services.prompt_context(board.model_input)
+        risk = turn_risk(board)
+        intent = turn_intent(board, risk)
 
         retrieved: list["SearchResult"] = []
         query = ""
         skill_context = ""
         if intent != IntentType.CHAT or risk != RiskLevel.LOW:
             query = board.model_input
-            if history and len(query.strip()) < 12:
-                previous = next((item.content for item in reversed(compacted_history) if item.role == "user"), "")
+            if len(query.strip()) < 12:
+                previous = next((item.content for item in reversed(self.services.recent_history) if item.role == "user"), "")
                 if previous:
                     query = f"{query}\n{previous[:120]}"
             retrieved = KnowledgeService(self.services.db, self.services.settings).retrieve(query)
@@ -384,33 +401,6 @@ class ContextAgent(BaseAutonomousAgent):
             ),
         )
 
-    def _load_history(self) -> list[AiMessage]:
-        from app.models.entities import ChatMessage
-
-        history = self.services.memory.load_recent(self.services.session.public_id)
-        if history:
-            return history
-        rows = (
-            self.services.db.query(ChatMessage)
-            .filter(ChatMessage.session_id == self.services.session.id)
-            .order_by(ChatMessage.created_at.desc())
-            .limit(self.services.settings.redis_memory_max_messages)
-            .all()
-        )
-        rows.reverse()
-        history = self.services.memory.messages_from_rows(rows)
-        if history:
-            self.services.memory.replace(self.services.session.public_id, history)
-        return history
-
-    def _bounded_model_history(self, history: list[AiMessage]) -> list[AiMessage]:
-        limit = max(2, self.services.settings.chat_history_limit * 2)
-        if len(history) <= limit:
-            return history
-        if history[0].role == "system":
-            return [history[0], *history[-(limit - 1):]]
-        return history[-limit:]
-
 
 class ResponseAgent(BaseAutonomousAgent):
     profile = AgentProfile(
@@ -430,8 +420,8 @@ class ResponseAgent(BaseAutonomousAgent):
             return AgentDecision(False, reason="response proposal already exists")
         if not board.latest_artifact("intent") or not board.latest_artifact("risk"):
             return AgentDecision(False, reason="response needs intent and risk artifacts")
-        intent = _intent(board)
-        risk = _risk_level(board)
+        risk = turn_risk(board)
+        intent = turn_intent(board, risk)
         if intent == IntentType.CHAT and risk == RiskLevel.LOW:
             return AgentDecision(True, 0.78, "normal chat response can be proposed")
         if board.latest_artifact("context") or risk == RiskLevel.HIGH:
@@ -441,54 +431,38 @@ class ResponseAgent(BaseAutonomousAgent):
         return AgentDecision(False, reason="waiting for context")
 
     def act(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
-        intent = _intent(board)
-        risk = _risk_level(board)
+        risk = turn_risk(board)
+        intent = turn_intent(board, risk)
         context = board.latest_artifact("context")
         context_payload = context.payload if context else {}
-        model_history = context_payload.get("modelHistory") or [AiMessage(role="user", content=board.model_input)]
-        memory_brief = context_payload.get("memoryBrief") or "无相关历史记忆。"
+        if context:
+            model_history = context_payload["modelHistory"]
+            memory_brief = context_payload["memoryBrief"]
+        elif risk == RiskLevel.HIGH:
+            model_history = [AiMessage(role="user", content=board.model_input)]
+            memory_brief = "无相关历史记忆。"
+        else:
+            model_history, memory_brief = self.services.prompt_context(board.model_input)
         knowledge = context_payload.get("retrievedKnowledge") or []
         skill_context = context_payload.get("skillContext") or ""
         knowledge_context = "\n\n".join(
             f"<reference source=\"{item.source}\">\n{item.content}\n</reference>"
             for item in knowledge
         )
-        if intent == IntentType.CHAT and risk == RiskLevel.LOW:
-            messages = [
-                PromptTemplates.answer_system_prompt(IntentType.CHAT, RiskLevel.LOW, "", self.services.user.display_name),
-                AiMessage(
-                    role="system",
-                    content=(
-                        f"{self.profile.system_prompt}\n"
-                        f"当前由 ResponseAgent 以 normal_chat mode 提出回复方案。\n"
-                        f"私有记忆：\n{_format_private_memory(self.private_memory())}\n"
-                        f"记忆摘要：\n{memory_brief}"
-                    ),
+        mode = "normal_chat" if intent == IntentType.CHAT else "support"
+        messages = [
+            PromptTemplates.answer_system_prompt(intent, risk, knowledge_context, self.services.user.display_name, skill_context),
+            AiMessage(
+                role="system",
+                content=(
+                    f"{self.profile.system_prompt}\n"
+                    f"当前由 ResponseAgent 以 {mode} mode 提出回复方案。\n"
+                    f"私有记忆：\n{_format_private_memory(self.private_memory())}\n"
+                    f"记忆摘要：\n{memory_brief}"
                 ),
-                *model_history,
-            ]
-            mode = "normal_chat"
-        else:
-            messages = [
-                PromptTemplates.answer_system_prompt(
-                    intent if intent != IntentType.CHAT else IntentType.CONSULT,
-                    risk,
-                    knowledge_context,
-                    self.services.user.display_name,
-                    skill_context,
-                ),
-                AiMessage(
-                    role="system",
-                    content=(
-                        f"{self.profile.system_prompt}\n"
-                        f"当前由 ResponseAgent 以 support mode 提出回复方案。\n"
-                        f"私有记忆：\n{_format_private_memory(self.private_memory())}\n"
-                        f"记忆摘要：\n{memory_brief}"
-                    ),
-                ),
-                *model_history,
-            ]
-            mode = "support"
+            ),
+            *model_history,
+        ]
         payload = {
             "messages": messages,
             "mode": mode,
@@ -544,41 +518,6 @@ class CoordinatorAgent(BaseAutonomousAgent):
     def remember_acceptance(self, artifact_id: str, reason: str) -> None:
         self.remember(f"accepted={artifact_id}; reason={reason}")
 
-
-def _intent(board: CollaborationBlackboard) -> IntentType:
-    artifact = board.latest_artifact("intent")
-    if artifact:
-        try:
-            return IntentType(str(artifact.payload.get("intent", IntentType.CHAT.value)).upper())
-        except ValueError:
-            return IntentType.CHAT
-    if has_high_risk_signal(board.user_input):
-        return IntentType.RISK
-    if has_consult_signal(board.user_input):
-        return IntentType.CONSULT
-    return IntentType.CHAT
-
-
-def _risk_level(board: CollaborationBlackboard) -> RiskLevel:
-    highest = RiskLevel.LOW
-    order = {RiskLevel.LOW: 1, RiskLevel.MEDIUM: 2, RiskLevel.HIGH: 3}
-    for artifact in board.artifacts_by_kind("risk"):
-        try:
-            risk = RiskLevel(str(artifact.payload.get("risk", RiskLevel.LOW.value)).upper())
-        except ValueError:
-            risk = RiskLevel.LOW
-        if order[risk] > order[highest]:
-            highest = risk
-    if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
-        return RiskLevel.HIGH
-    return highest
-
-
-def _context_history(board: CollaborationBlackboard) -> list[AiMessage]:
-    context = board.latest_artifact("context")
-    if not context:
-        return [AiMessage(role="user", content=board.model_input or board.user_input)]
-    return context.payload.get("modelHistory") or [AiMessage(role="user", content=board.model_input or board.user_input)]
 
 
 def _format_private_memory(items: list[AiMessage]) -> str:

@@ -20,12 +20,13 @@ from app.agents.coordinator import EventDrivenCoordinator
 from app.agents.events import AgentEvent, AgentEventType, CollaborationBlackboard
 from app.agents.registry import AgentRegistry
 from app.agents.result import AgentRunResult, AgentStep
+from app.agents.routing import turn_intent, turn_risk
 from app.core.config import Settings
 from app.core.enums import IntentType, RiskLevel
 from app.models.entities import ChatSession, UserAccount
 from app.schemas.dtos import AiMessage
 from app.services.agent_models import AgentModelRegistry
-from app.services.ai import AiClient, PromptTemplates
+from app.services.ai import PromptTemplates
 from app.services.assessment import hard_risk_assessment
 from app.services.knowledge import SearchResult
 from app.services.memory import RedisShortTermMemoryStore
@@ -44,7 +45,6 @@ class EventDrivenAgentRuntimeService:
     def __init__(self, db: Session, settings: Settings):
         self.db = db
         self.settings = settings
-        self.ai = AiClient(settings)
         self.memory = RedisShortTermMemoryStore(settings)
         self.model_registry = AgentModelRegistry(settings)
         self.private_memory = AgentPrivateMemory(settings)
@@ -55,7 +55,6 @@ class EventDrivenAgentRuntimeService:
             settings=self.settings,
             user=user,
             session=session,
-            ai=self.ai,
             model_registry=self.model_registry,
             memory=self.memory,
             private_memory=self.private_memory,
@@ -86,11 +85,9 @@ class EventDrivenAgentRuntimeService:
         return self._to_result(final_board, user)
 
     def _to_result(self, board: CollaborationBlackboard, user: UserAccount) -> AgentRunResult:
-        intent = self._select_intent(board)
-        risk = self._select_risk(board)
+        risk = turn_risk(board)
+        intent = turn_intent(board, risk)
         hard_risk = hard_risk_assessment(board.user_input)
-        if hard_risk:
-            intent, risk = IntentType.RISK, RiskLevel.HIGH
         context = board.latest_artifact("context")
         risk_artifact = board.latest_artifact("risk")
         accepted = board.accepted_artifact()
@@ -117,31 +114,6 @@ class EventDrivenAgentRuntimeService:
             collaboration_tasks=list(board.tasks.values()),
             collaboration_artifacts=list(board.artifacts),
         )
-
-    def _select_intent(self, board: CollaborationBlackboard) -> IntentType:
-        if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
-            return IntentType.RISK
-        artifact = board.latest_artifact("intent")
-        if not artifact:
-            return IntentType.CHAT
-        try:
-            return IntentType(str(artifact.payload.get("intent", IntentType.CHAT.value)).upper())
-        except ValueError:
-            return IntentType.CHAT
-
-    def _select_risk(self, board: CollaborationBlackboard) -> RiskLevel:
-        order = {RiskLevel.LOW: 1, RiskLevel.MEDIUM: 2, RiskLevel.HIGH: 3}
-        highest = RiskLevel.LOW
-        for artifact in board.artifacts_by_kind("risk"):
-            try:
-                risk = RiskLevel(str(artifact.payload.get("risk", RiskLevel.LOW.value)).upper())
-            except ValueError:
-                risk = RiskLevel.LOW
-            if order[risk] > order[highest]:
-                highest = risk
-        if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
-            return RiskLevel.HIGH
-        return highest
 
     def _fallback_messages(self, intent: IntentType, risk: RiskLevel, display_name: str, model_input: str) -> list[AiMessage]:
         return [

@@ -12,13 +12,14 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.models.entities import KnowledgeChunk
+from app.rag_eval.runner import load_cases, score_case, summarize_results
 from app.services.knowledge import KnowledgeService
 
 
 def benchmark(rounds: int, extra_chunks: int) -> dict:
     settings = Settings(_env_file=None, knowledge_vector_enabled=False, knowledge_vector_required=False)
     root = settings.project_root
-    cases = json.loads((root / settings.rag_eval_dataset).read_text(encoding="utf-8"))
+    cases = load_cases(root / settings.rag_eval_dataset)
     engine = create_engine("sqlite://")
     KnowledgeChunk.metadata.create_all(engine)
     with Session(engine) as db:
@@ -36,25 +37,27 @@ def benchmark(rounds: int, extra_chunks: int) -> dict:
         def retrieve(case):
             started = perf_counter()
             results = KnowledgeService(db, settings).retrieve(case["question"])
-            return (perf_counter() - started) * 1000, [result.source for result in results]
+            return (perf_counter() - started) * 1000, results
 
         cold_ms, _ = retrieve(cases[0])
         timings = []
-        rankings = {}
+        results_by_case = {}
         for _ in range(rounds):
             for case in cases:
-                elapsed_ms, sources = retrieve(case)
+                elapsed_ms, hits = retrieve(case)
                 timings.append(elapsed_ms)
-                rankings[case["id"]] = sources
+                results_by_case[case["id"]] = hits
 
     engine.dispose()
+    scored = [score_case(case, results_by_case[case["id"]], settings.knowledge_top_k) for case in cases]
     return {
         "chunks": chunks,
         "queries": len(timings),
         "coldMs": round(cold_ms, 3),
         "p50Ms": round(median(timings), 3),
         "p95Ms": round(sorted(timings)[math.ceil(len(timings) * 0.95) - 1], 3),
-        "rankings": rankings,
+        "metrics": summarize_results(scored, settings.knowledge_top_k),
+        "rankings": {key: [hit.source for hit in hits] for key, hits in results_by_case.items()},
     }
 
 

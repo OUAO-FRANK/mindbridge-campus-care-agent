@@ -9,7 +9,7 @@ from app.core.config import Settings
 from app.models.entities import KnowledgeChunk
 from app.rag_eval.runner import evaluate_case
 from app.services.knowledge import KnowledgeService, SearchResult
-from app.services.vector_store import VectorSearchHit
+from app.services.vector_store import VectorSearchHit, VectorStoreUnavailable
 
 
 class RetrievalTests(unittest.TestCase):
@@ -53,3 +53,19 @@ class RetrievalTests(unittest.TestCase):
         self.assertEqual(result["precisionAtK"], 0.25)
         self.assertEqual(result["reciprocalRank"], 0.5)
         self.assertAlmostEqual(result["ndcgAtK"], 1 / (1 + math.log2(3)))
+
+    def test_explicit_vector_rebuild_reports_adapter_failure(self):
+        self.service.ingest("a", "example")
+        with patch.object(self.service.vector_store, "can_embed", True), patch.object(
+            self.service.vector_store, "embed_texts", return_value=[[1.0]]
+        ), patch.object(self.service.vector_store, "sync_chunks", side_effect=RuntimeError("unavailable")):
+            with self.assertRaises(VectorStoreUnavailable):
+                self.service.rebuild_vector_index()
+
+    @patch("app.services.vector_store.httpx.post")
+    def test_vector_embedding_rejects_duplicate_result_indexes(self, post):
+        post.return_value.json.return_value = {
+            "data": [{"index": 0, "embedding": [1.0]}, {"index": 0, "embedding": [2.0]}],
+        }
+        with self.assertRaises(VectorStoreUnavailable):
+            self.service.vector_store._embed(["first", "second"])

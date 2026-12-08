@@ -21,23 +21,35 @@ class MindBridgeMcpToolClient:
     async def handle_report(self, report_id: int, risk_level: str | None) -> list[str]:
         try:
             async with self._session() as session:
-                results = [
-                    await self._call_tool(session, "mindbridge_excel_report", {"report_id": report_id}),
-                ]
-                case_id = None
-                if risk_level in {RiskLevel.MEDIUM.value, RiskLevel.HIGH.value}:
-                    case_result = await self._call_tool(session, "mindbridge_case_create", {"report_id": report_id})
-                    results.append(case_result)
-                    case_id = self._extract_case_id(case_result)
-                if risk_level == RiskLevel.HIGH.value:
-                    if case_id is None:
-                        raise McpToolError("高风险报告已创建，但无法解析 caseId，预警未发送")
-                    results.append(await self._call_tool(session, "mindbridge_alert_send", {"case_id": case_id}))
-                return results
+                try:
+                    return await self._handle_report(session, report_id, risk_level)
+                except McpToolError as exc:
+                    # Preserve tool errors across the transport's task-group shutdown.
+                    tool_error = exc
         except McpToolError:
             raise
         except Exception as exc:
             raise McpToolError(f"MCP 工具调用异常：{type(exc).__name__}: {exc}") from exc
+        raise tool_error
+
+    async def _handle_report(self, session: Any, report_id: int, risk_level: str | None) -> list[str]:
+        results = []
+        excel_error = None
+        try:
+            results.append(await self._call_tool(session, "mindbridge_excel_report", {"report_id": report_id}))
+        except McpToolError as exc:
+            excel_error = exc
+        if risk_level in {RiskLevel.MEDIUM.value, RiskLevel.HIGH.value}:
+            case_result = await self._call_tool(session, "mindbridge_case_create", {"report_id": report_id})
+            results.append(case_result)
+            if risk_level == RiskLevel.HIGH.value:
+                case_id = self._extract_case_id(case_result)
+                if case_id is None:
+                    raise McpToolError("高风险报告已创建，但无法解析 caseId，预警未发送")
+                results.append(await self._call_tool(session, "mindbridge_alert_send", {"case_id": case_id}))
+        if excel_error is not None:
+            raise excel_error
+        return results
 
     @asynccontextmanager
     async def _session(self) -> AsyncIterator[Any]:

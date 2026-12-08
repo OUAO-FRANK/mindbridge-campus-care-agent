@@ -66,6 +66,13 @@ class ChatMessage(Base):
     session: Mapped[ChatSession] = relationship(back_populates="messages")
 
 
+class ChatTurnReservation(Base):
+    __tablename__ = "chat_turn_reservations"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("user_accounts.id"), primary_key=True)
+    turn_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+
+
 class KnowledgeChunk(Base):
     __tablename__ = "knowledge_chunks"
 

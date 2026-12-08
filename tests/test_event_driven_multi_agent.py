@@ -36,6 +36,14 @@ class EventDrivenProtocolTests(unittest.TestCase):
         self.assertEqual(len(board.artifacts), 2)
         self.assertEqual(board.artifacts_by_kind("risk")[0].payload["risk"], "HIGH")
 
+    def test_dependent_tasks_wait_for_predecessor(self):
+        root = AgentTask(id="root", title="First")
+        dependent = AgentTask(id="dependent", title="Second", depends_on=("root",))
+        board = CollaborationBlackboard(turn_id="turn").add_task(root).add_task(dependent)
+        self.assertEqual([task.id for task in board.open_tasks()], ["root"])
+        board = board.update_task(root.close())
+        self.assertEqual([task.id for task in board.open_tasks()], ["dependent"])
+
 
 class DemoAgent:
     def __init__(self, name, capability, confidence):
@@ -105,6 +113,8 @@ class RegistryAndCoordinatorTests(unittest.TestCase):
         claimed = [event.actor for event in result.events if event.type == AgentEventType.TASK_CLAIMED]
         self.assertIn("AgentA", claimed)
         self.assertIn("AgentB", claimed)
+        self.assertEqual(result.tasks["task:understand"].claimed_by, ("AgentA",))
+        self.assertEqual(result.tasks["task:assess-safety"].claimed_by, ("AgentB",))
 
 
 class AgentModelRegistryTests(unittest.TestCase):

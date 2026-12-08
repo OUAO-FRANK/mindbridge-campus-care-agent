@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib import import_module
 from typing import Protocol
 
@@ -14,6 +15,14 @@ from app.services.privacy import PrivacySanitizer
 
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=8)
+def redis_client(url: str, timeout: float):
+    redis_module = import_module("redis")
+    return redis_module.Redis.from_url(
+        url, decode_responses=True, socket_timeout=timeout, socket_connect_timeout=timeout,
+    )
 
 
 class MemoryCompactionSettings(Protocol):
@@ -46,9 +55,11 @@ class RedisShortTermMemoryStore:
         key = self._key(session_public_id)
         payload = self._serialize(role, content)
         try:
-            self.client.rpush(key, payload)
-            self.client.ltrim(key, -self.settings.redis_memory_max_messages, -1)
-            self.client.expire(key, self.settings.redis_memory_ttl_seconds)
+            with self.client.pipeline() as pipe:
+                pipe.rpush(key, payload)
+                pipe.ltrim(key, -self.settings.redis_memory_max_messages, -1)
+                pipe.expire(key, self.settings.redis_memory_ttl_seconds)
+                pipe.execute()
         except Exception as exc:
             logger.warning("Redis memory append unavailable: %s", exc)
 
@@ -56,14 +67,14 @@ class RedisShortTermMemoryStore:
         if self.client is None:
             return
         key = self._key(session_public_id)
-        pipe = self.client.pipeline()
-        pipe.delete(key)
-        if messages:
-            pipe.rpush(key, *[self._serialize(message.role, message.content) for message in messages])
-            pipe.ltrim(key, -self.settings.redis_memory_max_messages, -1)
-            pipe.expire(key, self.settings.redis_memory_ttl_seconds)
         try:
-            pipe.execute()
+            with self.client.pipeline() as pipe:
+                pipe.delete(key)
+                if messages:
+                    pipe.rpush(key, *[self._serialize(message.role, message.content) for message in messages])
+                    pipe.ltrim(key, -self.settings.redis_memory_max_messages, -1)
+                    pipe.expire(key, self.settings.redis_memory_ttl_seconds)
+                pipe.execute()
         except Exception as exc:
             logger.warning("Redis memory replace unavailable: %s", exc)
 
@@ -75,9 +86,11 @@ class RedisShortTermMemoryStore:
                 data = json.loads(raw)
             except json.JSONDecodeError:
                 continue
-            role = str(data.get("role", "")).lower()
-            content = str(data.get("content", ""))
-            if role and content:
+            if not isinstance(data, dict):
+                continue
+            role = data.get("role")
+            content = data.get("content")
+            if role in ("user", "assistant", "system") and isinstance(content, str) and content:
                 messages.append(AiMessage(role=role, content=self.privacy.sanitize(content)))
         return messages
 
@@ -85,21 +98,10 @@ class RedisShortTermMemoryStore:
         if not self.settings.redis_url:
             return None
         try:
-            redis_module = import_module("redis")
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("请先安装 requirements.txt 中的 redis 依赖") from exc
-        client = redis_module.Redis.from_url(
-            self.settings.redis_url,
-            decode_responses=True,
-            socket_timeout=self.settings.redis_socket_timeout_seconds,
-            socket_connect_timeout=self.settings.redis_socket_timeout_seconds,
-        )
-        try:
-            client.ping()
-        except Exception as exc:
-            logger.warning("Redis memory disabled: %s", exc)
+            return redis_client(self.settings.redis_url, self.settings.redis_socket_timeout_seconds)
+        except (ValueError, ImportError) as exc:
+            logger.warning("Redis memory unavailable (%s)", type(exc).__name__)
             return None
-        return client
 
     def _message_from_row(self, row: ChatMessage) -> AiMessage:
         return AiMessage(role=row.role.lower(), content=self.privacy.sanitize(row.content))
@@ -129,7 +131,8 @@ def compact_history_for_prompt(
     for prompt context and auditability, not for student-facing display.
     """
 
-    sanitized = [AiMessage(role=item.role, content=PrivacySanitizer().sanitize(item.content)) for item in history]
+    privacy = PrivacySanitizer()
+    sanitized = [AiMessage(role=item.role, content=privacy.sanitize(item.content)) for item in history]
     if not sanitized:
         return [], "无相关历史记忆。"
 

@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -7,11 +8,28 @@ from app.api.routes import router
 from app.core.bootstrap import create_schema, seed_data
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.services.tool_queue import get_tool_queue_worker
+from app.services.tool_queue import ToolQueueWorker
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = get_settings()
+    settings.validate_runtime()
+    create_schema()
+    with SessionLocal() as db:
+        seed_data(db)
+
+    worker = ToolQueueWorker(settings)
+    try:
+        worker.start()
+        app.state.tool_queue_worker = worker
+        yield
+    finally:
+        worker.stop()
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MindBridge Campus Care", version="0.2.0")
+    app = FastAPI(title="MindBridge Campus Care", version="0.2.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def no_cache_frontend_assets(request, call_next):
@@ -20,25 +38,6 @@ def create_app() -> FastAPI:
         if path == "/" or path.endswith((".html", ".js", ".css")):
             response.headers["Cache-Control"] = "no-store"
         return response
-
-    @app.on_event("startup")
-    def startup() -> None:
-        get_settings().validate_runtime()
-        create_schema()
-        db = SessionLocal()
-        try:
-            seed_data(db)
-        finally:
-            db.close()
-        worker = get_tool_queue_worker(get_settings())
-        worker.start()
-        app.state.tool_queue_worker = worker
-
-    @app.on_event("shutdown")
-    def shutdown() -> None:
-        worker = getattr(app.state, "tool_queue_worker", None)
-        if worker is not None:
-            worker.stop()
 
     app.include_router(router)
     static_dir = Path(__file__).resolve().parent / "static"

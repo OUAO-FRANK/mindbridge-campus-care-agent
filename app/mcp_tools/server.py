@@ -1,7 +1,8 @@
 from app.core.bootstrap import create_schema
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.models.entities import PsychologicalReport
+from app.core.enums import ToolStatus
+from app.models.entities import PsychologicalReport, RiskCase
 from app.services.tools import ToolOrchestrationService
 
 try:
@@ -21,8 +22,10 @@ def mindbridge_excel_report(report_id: int) -> str:
     try:
         report = db.get(PsychologicalReport, report_id)
         if report is None:
-            return f"report {report_id} not found"
+            raise RuntimeError(f"report {report_id} not found")
         record = ToolOrchestrationService(db, get_settings()).write_excel(report)
+        if record.status != ToolStatus.SUCCESS.value:
+            raise RuntimeError(record.message)
         return f"success: {record.file_path}"
     finally:
         db.close()
@@ -36,7 +39,7 @@ def mindbridge_case_create(report_id: int) -> str:
     try:
         report = db.get(PsychologicalReport, report_id)
         if report is None:
-            return f"report {report_id} not found"
+            raise RuntimeError(f"report {report_id} not found")
         case = ToolOrchestrationService(db, get_settings()).create_case(report)
         return f"success: caseId={case.id}, reportId={case.report_id}, status={case.status}"
     finally:
@@ -49,12 +52,12 @@ def mindbridge_alert_send(case_id: int) -> str:
     create_schema()
     db = SessionLocal()
     try:
-        from app.models.entities import RiskCase
-
         case = db.get(RiskCase, case_id)
         if case is None:
-            return f"case {case_id} not found"
+            raise RuntimeError(f"case {case_id} not found")
         record = ToolOrchestrationService(db, get_settings()).send_case_alert(case)
+        if record.status != ToolStatus.SUCCESS.value:
+            raise RuntimeError(record.message)
         return f"{record.status}: caseId={case_id}, {record.channel} -> {record.recipient}: {record.message}"
     finally:
         db.close()
@@ -68,8 +71,6 @@ def mindbridge_alert_ack(case_id: int, actor: str, note: str = "") -> str:
     try:
         case = ToolOrchestrationService(db, get_settings()).acknowledge_case(case_id, actor, note)
         return f"success: caseId={case.id}, status={case.status}, acknowledgedBy={case.acknowledged_by}"
-    except RuntimeError as exc:
-        return str(exc)
     finally:
         db.close()
 
@@ -82,8 +83,6 @@ def mindbridge_case_resolve(case_id: int, actor: str, note: str = "") -> str:
     try:
         case = ToolOrchestrationService(db, get_settings()).resolve_case(case_id, actor, note)
         return f"success: caseId={case.id}, status={case.status}, resolvedBy={case.acknowledged_by}"
-    except (RuntimeError, ValueError) as exc:
-        return str(exc)
     finally:
         db.close()
 
@@ -96,8 +95,6 @@ def mindbridge_case_note_add(case_id: int, actor: str, note: str) -> str:
     try:
         record = ToolOrchestrationService(db, get_settings()).add_case_note(case_id, actor, note)
         return f"success: noteId={record.id}, caseId={record.case_id}"
-    except RuntimeError as exc:
-        return str(exc)
     finally:
         db.close()
 
@@ -110,8 +107,10 @@ def mindbridge_alert_notify(report_id: int) -> str:
     try:
         report = db.get(PsychologicalReport, report_id)
         if report is None:
-            return f"report {report_id} not found"
+            raise RuntimeError(f"report {report_id} not found")
         record = ToolOrchestrationService(db, get_settings()).notify(report)
+        if record.status != ToolStatus.SUCCESS.value:
+            raise RuntimeError(record.message)
         return f"{record.status}: {record.channel} -> {record.recipient}: {record.message}"
     finally:
         db.close()

@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MindBridge 管理员端</title>
-  <link rel="stylesheet" href="/styles.css?v=admin-observability-20260816">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body class="admin-page">
   <header class="topbar">
@@ -63,7 +64,7 @@
           <p class="panel-label">DATA INSIGHTS</p>
           <h2 id="insightTitle">咨询与风险数据洞察</h2>
         </div>
-        <span id="lastUpdated" class="update-stamp">等待数据刷新</span>
+        <span id="lastUpdated" class="update-stamp" role="status">等待数据刷新</span>
       </div>
 
       <div class="analytics-layout">
@@ -142,9 +143,9 @@
           <div class="section-head">
             <div>
               <p class="panel-label">RUN DETAIL</p>
-              <h3 id="traceDetailTitle">运行详情</h3>
+            <h3 id="traceDetailTitle" tabindex="-1">运行详情</h3>
             </div>
-            <span id="traceDetailState" class="hint">选择一条运行记录</span>
+            <span id="traceDetailState" class="hint" role="status">选择一条运行记录</span>
           </div>
           <div id="traceDetail" class="trace-detail">
             <div class="empty small">
@@ -233,14 +234,14 @@
           <span id="knowledgeState" class="hint">等待读取</span>
         </div>
         <form id="knowledgeUploadForm" class="upload-row">
-          <input id="knowledgeFile" type="file" accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain">
-          <button class="primary" type="submit">上传入库</button>
+          <input id="knowledgeFile" type="file" aria-label="知识库文件" accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain">
+          <button id="knowledgeUpload" class="primary" type="submit">上传入库</button>
         </form>
         <div class="admin-actions">
           <button id="rebuildVector" class="ghost" type="button">重建向量索引</button>
           <button id="backupVector" class="ghost" type="button">备份向量索引</button>
         </div>
-        <p id="knowledgeUploadState" class="hint">支持 PDF、Markdown、txt 文件</p>
+        <p id="knowledgeUploadState" class="hint" role="status">支持 PDF、Markdown、txt 文件</p>
       </section>
 
       <section class="panel">
@@ -249,7 +250,7 @@
             <p class="panel-label">SESSION ARCHIVE</p>
             <h2>会话档案审阅</h2>
           </div>
-          <span id="conversationState" class="hint">选择一条报告查看</span>
+          <span id="conversationState" class="hint" role="status">选择一条报告查看</span>
         </div>
         <div id="conversationDetail" class="conversation-detail">
           <div class="empty small">
@@ -261,6 +262,7 @@
     </section>
   </main>
 
-  <script src="/admin.js?v=admin-observability-20260816"></script>
+  <script src="/common.js"></script>
+  <script src="/admin.js"></script>
 </body>
 </html>

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import re
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -13,6 +15,9 @@ from app.models.entities import KnowledgeChunk
 
 PRIMARY_RETRIEVAL_LABEL = "Chroma vector + BM25 hybrid + local reranker"
 FALLBACK_RETRIEVAL_LABEL = "local BM25 + lexical reranker"
+SNAPSHOT_NAME = re.compile(r"^\d{8}-\d{6}-\d{6}$")
+EMBEDDING_BATCH_SIZE = 64
+CHROMA_BATCH_SIZE = 256
 
 
 class VectorStoreUnavailable(RuntimeError):
@@ -66,26 +71,38 @@ class ChromaKnowledgeStore:
         self.can_embed = True
 
     def upsert_chunks(self, chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> int:
-        rows = [chunk for chunk in chunks if chunk.id is not None and chunk.content.strip()]
+        if len(chunks) != len(embeddings):
+            raise VectorStoreUnavailable("向量数量与知识分块不匹配")
+        rows = [(chunk, vector) for chunk, vector in zip(chunks, embeddings) if chunk.id is not None and chunk.content.strip()]
         if not rows:
             return 0
-        ids = [self._id(chunk.id) for chunk in rows]
-        documents = [chunk.content for chunk in rows]
-        metadatas = [
-            {"db_id": int(chunk.id), "source": chunk.source, "source_index": int(chunk.source_index)}
-            for chunk in rows
-        ]
-        self.collection.upsert(ids=ids, documents=documents, metadatas=metadatas, embeddings=embeddings)
-        self.snapshot()
+        for offset in range(0, len(rows), CHROMA_BATCH_SIZE):
+            batch = rows[offset:offset + CHROMA_BATCH_SIZE]
+            self.collection.upsert(
+                ids=[self._id(chunk.id) for chunk, _ in batch],
+                documents=[chunk.content for chunk, _ in batch],
+                metadatas=[
+                    {"db_id": chunk.id, "source": chunk.source, "source_index": chunk.source_index}
+                    for chunk, _ in batch
+                ],
+                embeddings=[vector for _, vector in batch],
+            )
         return len(rows)
 
     def sync_chunks(self, chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> int:
-        valid_ids = {self._id(int(chunk.id)) for chunk in chunks if chunk.id is not None}
-        current_ids = set(self.collection.get().get("ids", []))
+        return self._sync(self.collection.get(include=[])["ids"], chunks, embeddings)
+
+    def sync_source(self, source: str, chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> int:
+        return self._sync(self.collection.get(where={"source": source}, include=[])["ids"], chunks, embeddings)
+
+    def _sync(self, ids: list[str], chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> int:
+        valid_ids = {self._id(chunk.id) for chunk in chunks if chunk.id is not None}
+        current_ids = set(ids)
         stale_ids = sorted(current_ids - valid_ids)
-        if stale_ids:
-            self.collection.delete(ids=stale_ids)
-        return self.upsert_chunks(chunks, embeddings)
+        indexed = self.upsert_chunks(chunks, embeddings)
+        for offset in range(0, len(stale_ids), CHROMA_BATCH_SIZE):
+            self.collection.delete(ids=stale_ids[offset:offset + CHROMA_BATCH_SIZE])
+        return indexed
 
     def matches_chunks(self, chunks: list[KnowledgeChunk]) -> bool:
         expected = {self._id(chunk.id): (chunk.source, chunk.source_index, chunk.content) for chunk in chunks}
@@ -95,11 +112,6 @@ class ChromaKnowledgeStore:
             for key, content, metadata in zip(stored["ids"], stored["documents"] or [], stored["metadatas"] or [])
         }
         return actual == expected
-
-    def delete_source(self, source: str) -> None:
-        if not self.can_embed:
-            return
-        self.collection.delete(where={"source": source})
 
     def query(self, query_embedding: list[float], top_k: int) -> list[VectorSearchHit]:
         result = self.collection.query(
@@ -128,14 +140,21 @@ class ChromaKnowledgeStore:
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not self.can_embed:
             raise VectorStoreUnavailable(self.error or "Chroma + text-embedding-3-small 主检索方案不可用")
-        return self._embed(texts)
+        embeddings = []
+        for offset in range(0, len(texts), EMBEDDING_BATCH_SIZE):
+            embeddings.extend(self._embed(texts[offset:offset + EMBEDDING_BATCH_SIZE]))
+        if embeddings and any(len(vector) != len(embeddings[0]) for vector in embeddings):
+            raise VectorStoreUnavailable("同一批知识分块的向量维度不一致")
+        return embeddings
 
     def snapshot(self) -> str | None:
         if not self.can_embed:
             return None
         if not self.persist_dir.exists():
             return None
-        snapshot_root = self._resolve_path(self.settings.chroma_snapshot_dir)
+        snapshot_root = self._resolve_path(self.settings.chroma_snapshot_dir).resolve()
+        if snapshot_root.is_relative_to(self.persist_dir.resolve()):
+            raise VectorStoreUnavailable("快照目录必须位于 Chroma 数据目录之外")
         snapshot_root.mkdir(parents=True, exist_ok=True)
         destination = snapshot_root / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         shutil.copytree(self.persist_dir, destination)
@@ -154,17 +173,26 @@ class ChromaKnowledgeStore:
         }
         headers = {"Authorization": f"Bearer {self.settings.openai_api_key}"}
         response = httpx.post(
-            f"{self.settings.openai_base_url}/embeddings",
+            f"{self.settings.openai_base_url.rstrip('/')}/embeddings",
             headers=headers,
             json=payload,
             timeout=self.settings.embedding_timeout_seconds,
         )
         response.raise_for_status()
-        rows = sorted(response.json().get("data", []), key=lambda item: item.get("index", 0))
-        embeddings = [row.get("embedding") for row in rows]
-        if len(embeddings) != len(texts) or any(not embedding for embedding in embeddings):
+        data = response.json()
+        rows = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or len(rows) != len(texts):
             raise VectorStoreUnavailable("OpenAI embeddings 接口返回向量数量不匹配")
-        return [[float(value) for value in embedding] for embedding in embeddings]
+        indexed = {}
+        for row in rows:
+            index = row.get("index") if isinstance(row, dict) else None
+            if type(index) is not int or not 0 <= index < len(texts) or index in indexed:
+                raise VectorStoreUnavailable("OpenAI embeddings 接口返回重复或无效的向量索引")
+            vector = validated_embedding(row.get("embedding"))
+            if vector is None:
+                raise VectorStoreUnavailable("OpenAI embeddings 接口返回无效的向量")
+            indexed[index] = vector
+        return [indexed[index] for index in range(len(texts))]
 
     def _resolve_path(self, value: str) -> Path:
         path = Path(value)
@@ -172,7 +200,11 @@ class ChromaKnowledgeStore:
 
     def _prune_snapshots(self, snapshot_root: Path) -> None:
         keep = max(1, self.settings.chroma_snapshot_keep)
-        snapshots = sorted([path for path in snapshot_root.iterdir() if path.is_dir()], reverse=True)
+        snapshots = sorted(
+            [path for path in snapshot_root.iterdir()
+             if SNAPSHOT_NAME.fullmatch(path.name) and path.is_dir() and not path.is_symlink()],
+            reverse=True,
+        )
         for stale in snapshots[keep:]:
             shutil.rmtree(stale, ignore_errors=True)
 
@@ -181,3 +213,14 @@ class ChromaKnowledgeStore:
 
 
 ChromaKnowledgeVectorStore = ChromaKnowledgeStore
+
+
+def validated_embedding(value: object) -> list[float] | None:
+    if not isinstance(value, list) or not value:
+        return None
+    try:
+        if all(type(item) in (int, float) and math.isfinite(item) for item in value):
+            return [float(item) for item in value]
+    except OverflowError:
+        return None
+    return None

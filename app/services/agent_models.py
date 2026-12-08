@@ -31,13 +31,16 @@ class AgentModelRegistry:
 
     def profile_for(self, agent_name: str) -> AgentModelProfile:
         alias = AGENT_MODEL_ALIASES.get(agent_name, _snake(agent_name.removesuffix("Agent")))
-        provider = self._setting(f"agent_model_{alias}_provider", self._default_provider())
+        provider = self._setting(f"agent_model_{alias}_provider", self._default_provider()).strip().lower()
         model = self._setting(f"agent_model_{alias}_model", self._default_model(provider))
         temperature = float(self._setting(f"agent_model_{alias}_temperature", getattr(self.settings, "ai_temperature", 0.35)))
         max_tokens = int(self._setting(f"agent_model_{alias}_max_tokens", getattr(self.settings, "ai_max_tokens", 512)))
         return AgentModelProfile(provider=provider, model=model, temperature=temperature, max_tokens=max_tokens)
 
     def client_for(self, agent_name: str) -> AiClient:
+        return AiClient(self.settings_for(agent_name))
+
+    def settings_for(self, agent_name: str) -> Settings:
         profile = self.profile_for(agent_name)
         settings = copy.copy(self.settings)
         settings.ai_provider = profile.provider
@@ -49,7 +52,7 @@ class AgentModelRegistry:
             settings.deepseek_model = profile.model
         else:
             settings.ollama_model = profile.model
-        return AiClient(settings)
+        return settings
 
     def _setting(self, name: str, fallback: Any) -> Any:
         value = getattr(self.settings, name, None)
@@ -58,7 +61,7 @@ class AgentModelRegistry:
         return value
 
     def _default_provider(self) -> str:
-        return self._setting("agent_model_default_provider", getattr(self.settings, "ai_provider", "mock")).lower()
+        return self._setting("agent_model_default_provider", getattr(self.settings, "ai_provider", "mock")).strip().lower()
 
     def _default_model(self, provider: str) -> str:
         configured = self._setting("agent_model_default_model", "")

@@ -1,15 +1,19 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
 from datetime import datetime, timezone
+from unittest.mock import patch
 
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import Settings
 from app.core.enums import RiskCaseStatus
-from app.core.security import hash_password, verify_password
+from app.core.security import hash_password, require_admin, verify_password
 from app.core.bootstrap import demo_users_enabled
-from app.core.database import Base
+from app.core.database import Base, get_db
+from app.main import create_app
 from app.models.entities import ToolJob
 from app.core.enums import ToolJobKind, ToolJobStatus
 from app.services.knowledge import validate_knowledge_upload
@@ -99,6 +103,54 @@ class ReleaseBoundaryTests(unittest.TestCase):
         finally:
             session.close()
             engine.dispose()
+
+
+class UploadRouteTests(unittest.TestCase):
+    def setUp(self):
+        app = create_app()
+        app.dependency_overrides[require_admin] = lambda: None
+        app.dependency_overrides[get_db] = lambda: None
+        self.client = TestClient(app)
+
+    def test_rejects_oversized_upload_before_constructing_ingest_service(self):
+        with patch("app.api.routes.get_settings", return_value=Settings(knowledge_upload_max_bytes=5)), patch(
+            "app.api.routes.KnowledgeService", side_effect=AssertionError("oversized upload reached ingest service")
+        ):
+            response = self.client.post("/api/admin/knowledge/file", files={"file": ("notes.md", b"sample")})
+
+        self.assertEqual(response.status_code, 413)
+
+    def test_processes_file_at_limit_outside_request_event_loop(self):
+        def ingest_file(filename, data):
+            with self.assertRaises(RuntimeError):
+                asyncio.get_running_loop()
+            self.assertEqual((filename, data), ("notes.md", b"hello"))
+            return 1
+
+        with patch("app.api.routes.get_settings", return_value=Settings(knowledge_upload_max_bytes=5)), patch(
+            "app.api.routes.KnowledgeService", return_value=SimpleNamespace(ingest_file=ingest_file)
+        ):
+            response = self.client.post("/api/admin/knowledge/file", files={"file": ("notes.md", b"hello")})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"source": "notes.md", "chunks": 1})
+
+
+class AppLifespanTests(unittest.TestCase):
+    def test_each_startup_uses_a_fresh_worker(self):
+        app = create_app()
+        with patch("app.main.get_settings", return_value=Settings()), patch("app.main.create_schema"), patch(
+            "app.main.seed_data"
+        ), patch.object(ToolQueueWorker, "start", autospec=True) as start, patch.object(
+            ToolQueueWorker, "stop", autospec=True
+        ) as stop:
+            for _ in range(2):
+                with TestClient(app) as client:
+                    self.assertEqual(client.get("/actuator/health").json(), {"status": "UP"})
+
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(start.call_args_list, stop.call_args_list)
+        self.assertIsNot(start.call_args_list[0].args[0], start.call_args_list[1].args[0])
 
 
 if __name__ == "__main__":

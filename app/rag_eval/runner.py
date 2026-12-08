@@ -6,7 +6,7 @@ from pathlib import Path
 from app.core.bootstrap import create_schema, seed_data
 from app.core.config import get_settings
 from app.core.database import SessionLocal
-from app.services.knowledge import KnowledgeService
+from app.services.knowledge import KnowledgeService, SearchResult
 
 
 def evaluate() -> dict:
@@ -17,21 +17,12 @@ def evaluate() -> dict:
         seed_data(db)
         service = KnowledgeService(db, settings)
         dataset_path = Path(settings.rag_eval_dataset)
-        cases = json.loads(dataset_path.read_text(encoding="utf-8"))
+        cases = load_cases(dataset_path)
         results = [evaluate_case(service, case, settings.knowledge_top_k) for case in cases]
-        total = max(1, len(results))
-        hits = [item for item in results if item["hit"]]
         report = {
             "createdAt": datetime.now(timezone.utc).isoformat(),
             "dataset": settings.rag_eval_dataset,
-            "topK": settings.knowledge_top_k,
-            "totalCases": len(results),
-            "recallAtK": sum(item["recallAtK"] for item in results) / total,
-            "precisionAtK": sum(item["precisionAtK"] for item in results) / total,
-            "mrr": sum(item["reciprocalRank"] for item in results) / total,
-            "ndcgAtK": sum(item["ndcgAtK"] for item in results) / total,
-            "hitRate": len(hits) / total,
-            "averageFirstRelevantRank": sum(item["firstRelevantRank"] for item in hits) / max(1, len(hits)),
+            **summarize_results(results, settings.knowledge_top_k),
             "results": results,
         }
         output = Path(settings.rag_eval_output)
@@ -42,16 +33,52 @@ def evaluate() -> dict:
         db.close()
 
 
+def load_cases(path: Path) -> list[dict]:
+    cases = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"RAG dataset {path.name} must contain at least one case")
+    ids = set()
+    for case in cases:
+        if not isinstance(case, dict) or not all(isinstance(case.get(field), str) and case[field].strip()
+                                                 for field in ("id", "question")):
+            raise ValueError(f"RAG dataset {path.name} must give each case an id and a question")
+        if case["id"] in ids:
+            raise ValueError(f"RAG dataset {path.name} contains duplicate case {case['id']}")
+        ids.add(case["id"])
+    return cases
+
+
+def summarize_results(results: list[dict], top_k: int) -> dict:
+    total = max(1, len(results))
+    hits = [item for item in results if item["hit"]]
+    return {
+        "topK": top_k,
+        "totalCases": len(results),
+        "recallAtK": sum(item["recallAtK"] for item in results) / total,
+        "precisionAtK": sum(item["precisionAtK"] for item in results) / total,
+        "mrr": sum(item["reciprocalRank"] for item in results) / total,
+        "ndcgAtK": sum(item["ndcgAtK"] for item in results) / total,
+        "hitRate": len(hits) / total,
+        "averageFirstRelevantRank": sum(item["firstRelevantRank"] for item in hits) / max(1, len(hits)),
+    }
+
+
 def evaluate_case(service: KnowledgeService, case: dict, top_k: int) -> dict:
-    if not case.get("expectedSources"):
+    return score_case(case, service.retrieve(case["question"], top_k), top_k)
+
+
+def score_case(case: dict, retrieved: list[SearchResult], top_k: int) -> dict:
+    labels = case.get("expectedSources")
+    if not isinstance(labels, list) or not labels or not all(isinstance(label, str) and label.strip() for label in labels):
         raise ValueError(f"RAG case {case.get('id', '<unknown>')} must label at least one expected source")
-    retrieved = service.retrieve(case["question"], top_k)
-    expected_sources = {source.casefold() for source in case["expectedSources"]}
+    if top_k < 1:
+        raise ValueError("RAG top_k must be positive")
+    expected_sources = {source.strip().casefold() for source in labels}
     observed_sources = set()
     items = []
     first_rank = 0
     relevant_count = 0
-    for index, item in enumerate(retrieved, start=1):
+    for index, item in enumerate(retrieved[:top_k], start=1):
         source = item.source.casefold()
         relevant = source in expected_sources and source not in observed_sources
         observed_sources.add(source)
@@ -76,8 +103,8 @@ def evaluate_case(service: KnowledgeService, case: dict, top_k: int) -> dict:
         "retrieved": items,
         "hit": hit,
         "firstRelevantRank": first_rank,
-        "recallAtK": relevant_count / len(expected_sources) if expected_sources else 0.0,
-        "precisionAtK": relevant_count / top_k if top_k > 0 else 0.0,
+        "recallAtK": relevant_count / len(expected_sources),
+        "precisionAtK": relevant_count / top_k,
         "reciprocalRank": 1.0 / first_rank if hit else 0.0,
         "ndcgAtK": ndcg(items, min(top_k, len(expected_sources))),
     }

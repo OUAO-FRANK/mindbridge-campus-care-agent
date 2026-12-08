@@ -1,11 +1,7 @@
-const AUTH_KEY = "mindbridge.auth";
-
 const state = {
   sessionId: null,
-  turnId: null,
-  sending: false,
-  profile: null,
-  modelName: "mock"
+  turn: null,
+  request: null
 };
 
 const els = {
@@ -23,50 +19,6 @@ const els = {
   charCount: document.querySelector("#charCount")
 };
 
-function readAuth() {
-  try {
-    return JSON.parse(sessionStorage.getItem(AUTH_KEY) || "null");
-  } catch {
-    return null;
-  }
-}
-
-function clearAuth() {
-  sessionStorage.removeItem(AUTH_KEY);
-}
-
-function authHeader() {
-  const auth = readAuth();
-  if (!auth?.token) {
-    window.location.replace("/");
-    return "";
-  }
-  return `Basic ${auth.token}`;
-}
-
-async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}), Authorization: authHeader() };
-  const response = await fetch(path, { ...options, headers });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `${response.status} ${response.statusText}`);
-  }
-  return response;
-}
-
-function setPill(el, text, tone = "ok") {
-  el.textContent = text;
-  el.className = `pill ${tone}`;
-}
-
-function isAdmin(profile) {
-  return profile.roles?.some((role) => role.authority === "ROLE_ADMIN");
-}
-
-function displayModel(model) {
-  return (model || "").includes("mindbridge-qwen2.5-7b-ft") ? "微调 Qwen2.5-7B" : model;
-}
-
 function studentDisplayName(profile) {
   return profile.displayName === "Demo Student" ? "Student" : (profile.displayName || profile.username || "Student");
 }
@@ -81,17 +33,7 @@ function greetingForNow() {
 }
 
 function updateCharCount() {
-  els.charCount.textContent = `${els.messageInput.value.length} / 1000`;
-}
-
-async function checkHealth() {
-  try {
-    const response = await fetch("/actuator/health");
-    const body = await response.json();
-    setPill(els.serviceState, body.status === "UP" ? "服务正常" : "服务异常", body.status === "UP" ? "ok" : "danger");
-  } catch {
-    setPill(els.serviceState, "后端未连接", "warn");
-  }
+  els.charCount.textContent = `${els.messageInput.value.length} / ${els.messageInput.maxLength}`;
 }
 
 async function loadProfile() {
@@ -102,7 +44,6 @@ async function loadProfile() {
       window.location.replace("/admin.html");
       return null;
     }
-    state.profile = profile;
     const displayName = studentDisplayName(profile);
     els.activeAccount.textContent = displayName;
     els.studentGreeting.textContent = `${greetingForNow()}，${displayName}`;
@@ -111,17 +52,6 @@ async function loadProfile() {
     clearAuth();
     window.location.replace("/");
     return null;
-  }
-}
-
-async function loadAgentStatus() {
-  const response = await api("/api/agent/status");
-  const status = await response.json();
-  state.modelName = status.model || "mock";
-  if (status.realModelEnabled) {
-    setPill(els.modelState, `${status.provider} / ${displayModel(state.modelName)}`, "ok");
-  } else {
-    setPill(els.modelState, "mock 演示", "warn");
   }
 }
 
@@ -208,76 +138,142 @@ function renderRunSummary(message, summary, knowledge) {
   message.runSummary.hidden = false;
 }
 
-function parseSse(buffer, onEvent) {
-  const parts = buffer.split("\n\n");
-  const rest = parts.pop();
-  for (const part of parts) {
-    const dataLine = part.split("\n").find((line) => line.startsWith("data: "));
-    if (!dataLine) continue;
-    onEvent(JSON.parse(dataLine.slice(6)));
+async function readSse(body, onEvent) {
+  if (!body) throw new Error("服务未返回回复");
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const data = [];
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      let start = 0;
+      for (const separator of buffer.matchAll(/\r\n|\r|\n/g)) {
+        const end = separator.index + separator[0].length;
+        // A CRLF pair can span two reads.
+        if (!done && separator[0] === "\r" && end === buffer.length) break;
+        const line = buffer.slice(start, separator.index);
+        start = end;
+        if (line.startsWith("data:")) {
+          data.push(line.slice(5).replace(/^ /, ""));
+        } else if (!line && data.length) {
+          const payload = data.join("\n");
+          data.length = 0;
+          if (payload && onEvent(JSON.parse(payload))) return;
+        }
+      }
+      buffer = buffer.slice(start);
+      if (done) throw new Error("回复连接已中断");
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  return rest;
 }
 
-async function sendMessage(event) {
+function sendMessage(event) {
   event.preventDefault();
-  if (state.sending) return;
+  if (state.request) return;
   const message = els.messageInput.value.trim();
   if (!message) return;
-  state.sending = true;
-  els.sendButton.disabled = true;
-  setPill(els.sessionBadge, "THINKING", "warn");
+  if (state.turn) state.turn.retry.hidden = true;
   els.messageInput.value = "";
   updateCharCount();
   addMessage("user", message);
   const assistant = addMessage("assistant", "");
+  const status = document.createElement("p");
+  status.className = "hint turn-status";
+  status.setAttribute("role", "status");
+  const retry = document.createElement("button");
+  retry.type = "button";
+  retry.className = "ghost retry-turn";
+  retry.textContent = "重试回复";
+  assistant.row.append(status, retry);
+  const turn = {
+    assistant,
+    status,
+    retry,
+    payload: {
+      sessionId: state.sessionId,
+      turnId: globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+      message
+    }
+  };
+  state.turn = turn;
+  retry.addEventListener("click", () => requestReply(turn));
+  return requestReply(turn);
+}
+
+async function requestReply(turn) {
+  if (state.request || state.turn !== turn) return;
+  const controller = new AbortController();
+  state.request = controller;
+  els.sendButton.disabled = true;
+  setPill(els.sessionBadge, "THINKING", "warn");
+  const { assistant, status, retry } = turn;
+  assistant.bubble.hidden = false;
+  assistant.bubble.textContent = "";
+  assistant.runSummary.hidden = true;
+  status.textContent = "";
+  status.hidden = true;
+  retry.hidden = true;
   let raw = "";
-  state.turnId = globalThis.crypto?.randomUUID?.() || `turn-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
   try {
     const response = await api("/api/chat/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sessionId: state.sessionId, turnId: state.turnId, message })
+      body: JSON.stringify(turn.payload),
+      signal: controller.signal
     });
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let streamFailed = false;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      buffer = parseSse(buffer, (eventData) => {
-        if (eventData.type === "meta") {
-          state.sessionId = eventData.sessionId;
-          renderRunSummary(assistant, eventData.runSummary, eventData.knowledge || []);
-        }
-        if (eventData.type === "token") {
-          raw += eventData.content || "";
-          assistant.bubble.textContent = raw;
-          els.messages.scrollTop = els.messages.scrollHeight;
-        }
-        if (eventData.type === "error") {
-          streamFailed = true;
-          if (!raw) assistant.bubble.textContent = eventData.message || "MCP 工具调用失败";
-          setPill(els.sessionBadge, "ERROR", "danger");
-        }
-      });
+    if (state.request !== controller) {
+      await response.body?.cancel();
+      return;
     }
-    if (!streamFailed) setPill(els.sessionBadge, "DONE", "ok");
+    await readSse(response.body, (eventData) => {
+      if (state.request !== controller) return true;
+      if (eventData.sessionId) state.sessionId = eventData.sessionId;
+      if (eventData.type === "meta") {
+        renderRunSummary(assistant, eventData.runSummary, eventData.knowledge);
+      }
+      if (eventData.type === "token") {
+        raw += eventData.content || "";
+        const nearBottom = els.messages.scrollHeight - els.messages.scrollTop - els.messages.clientHeight < 40;
+        assistant.bubble.textContent = raw;
+        if (nearBottom) els.messages.scrollTop = els.messages.scrollHeight;
+      }
+      if (eventData.type === "error") {
+        throw new Error(eventData.content || eventData.message || "回复暂时中断");
+      }
+      return eventData.type === "done";
+    });
+    if (state.request === controller) setPill(els.sessionBadge, "DONE");
   } catch (error) {
-    assistant.bubble.textContent = `发送失败：${error.message}`;
+    if (state.request !== controller) return;
+    assistant.bubble.hidden = !raw;
+    status.textContent = error.message;
+    status.hidden = false;
+    retry.hidden = false;
     setPill(els.sessionBadge, "ERROR", "danger");
   } finally {
-    state.sending = false;
-    els.sendButton.disabled = false;
+    if (state.request === controller) {
+      state.request = null;
+      els.sendButton.disabled = false;
+    }
   }
 }
 
+function cancelReply() {
+  state.request?.abort();
+  state.request = null;
+}
+
 function resetSession() {
+  cancelReply();
   state.sessionId = null;
-  state.turnId = null;
+  state.turn = null;
+  els.sendButton.disabled = false;
   els.messages.innerHTML = `
     <div class="empty student-welcome">
       <span class="welcome-kicker">A FRESH START</span>
@@ -287,10 +283,12 @@ function resetSession() {
   `;
   els.messageInput.value = "";
   updateCharCount();
+  els.messageInput.focus();
   setPill(els.sessionBadge, "READY");
 }
 
 function logout() {
+  cancelReply();
   clearAuth();
   window.location.assign("/");
 }
@@ -307,8 +305,8 @@ els.chatForm.addEventListener("submit", sendMessage);
 els.newSession.addEventListener("click", resetSession);
 els.switchAccount.addEventListener("click", logout);
 
-checkHealth();
+checkHealth(els.serviceState);
 loadProfile().then((profile) => {
-  if (profile) loadAgentStatus();
+  if (profile) loadAgentStatus(els.modelState);
 });
 updateCharCount();
