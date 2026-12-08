@@ -86,6 +86,7 @@ class Settings(BaseSettings):
     tool_queue_batch_size: int = 10
     tool_queue_max_attempts: int = 3
     tool_queue_retry_delay_seconds: float = 15.0
+    tool_queue_lease_seconds: float = 60.0
     tool_queue_excel_workers: int = 1
     tool_queue_email_workers: int = 2
     alert_email_rate_limit_per_minute: int = 30
