@@ -46,13 +46,13 @@ class ToolExecutionTests(unittest.TestCase):
     def test_alert_with_dead_case_job_moves_to_dead_letter(self):
         _, case, alert = ToolQueueService(self.db, self.settings).enqueue_report(self.report.id, self.report.risk_level)
         case.status = ToolJobStatus.DEAD.value
-        alert.status = ToolJobStatus.RUNNING.value
         self.db.commit()
 
         worker = ToolQueueWorker(self.settings)
         self.addCleanup(worker.stop)
         with patch("app.services.tool_queue.SessionLocal", self.sessions):
-            worker._run_job(alert.id)
+            [(job_id, token)] = worker._claim_jobs(self.db, ToolJob.id == alert.id, 1)
+            worker._run_job(job_id, token)
 
         self.db.refresh(alert)
         self.assertEqual(alert.status, ToolJobStatus.DEAD.value)
@@ -62,7 +62,6 @@ class ToolExecutionTests(unittest.TestCase):
 
     def test_database_error_can_be_recorded_after_failed_transaction(self):
         job, *_ = ToolQueueService(self.db, self.settings).enqueue_report(self.report.id, self.report.risk_level)
-        job.status = ToolJobStatus.RUNNING.value
         job.max_attempts = 1
         self.db.commit()
 
@@ -73,8 +72,9 @@ class ToolExecutionTests(unittest.TestCase):
         worker = ToolQueueWorker(self.settings)
         self.addCleanup(worker.stop)
         with patch("app.services.tool_queue.SessionLocal", self.sessions), patch.object(worker, "_execute", fail_commit):
+            [(job_id, token)] = worker._claim_jobs(self.db, ToolJob.id == job.id, 1)
             with patch("app.services.tool_queue.logger"):
-                worker._run_job(job.id)
+                worker._run_job(job_id, token)
 
         self.db.refresh(job)
         self.assertEqual(job.status, ToolJobStatus.DEAD.value)

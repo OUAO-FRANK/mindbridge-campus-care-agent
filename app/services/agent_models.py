@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.core.config import Settings
+from app.core.enums import EmotionLabel, IntentType, RiskLevel
 from app.services.ai import AiClient
 
 
@@ -14,6 +15,25 @@ AGENT_MODEL_ALIASES = {
     "SafetyAgent": "safety",
     "ContextAgent": "context",
     "ResponseAgent": "response",
+}
+
+ASSESSMENT_PROPERTIES = {
+    "emotion": {"type": "string", "enum": [item.value for item in EmotionLabel]},
+    "emotionScore": {"type": "number"},
+    "risk": {"type": "string", "enum": [item.value for item in RiskLevel]},
+    "confidence": {"type": "number"},
+    "actionRequired": {"type": "string", "enum": ["NONE", "COUNSELOR_FOLLOW_UP", "IMMEDIATE_HUMAN_HANDOFF"]},
+    "summary": {"type": "string"},
+}
+
+OLLAMA_COMPLETION_SCHEMAS = {
+    "UnderstandingAgent": {"type": "string", "enum": [item.value for item in IntentType]},
+    "SafetyAgent": {
+        "type": "object",
+        "properties": ASSESSMENT_PROPERTIES,
+        "required": list(ASSESSMENT_PROPERTIES),
+        "additionalProperties": False,
+    },
 }
 
 
@@ -38,7 +58,7 @@ class AgentModelRegistry:
         return AgentModelProfile(provider=provider, model=model, temperature=temperature, max_tokens=max_tokens)
 
     def client_for(self, agent_name: str) -> AiClient:
-        return AiClient(self.settings_for(agent_name))
+        return AiClient(self.settings_for(agent_name), ollama_completion_schema=OLLAMA_COMPLETION_SCHEMAS.get(agent_name))
 
     def settings_for(self, agent_name: str) -> Settings:
         profile = self.profile_for(agent_name)

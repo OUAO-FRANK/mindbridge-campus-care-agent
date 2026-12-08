@@ -41,6 +41,7 @@ The runtime is event-driven in its coordination model: agents claim open tasks, 
 ## Reliability boundaries
 
 - `ToolJob(report_id, kind)` is unique and queue insertion is idempotent.
-- Pending jobs are claimed with a conditional database update, so two workers cannot both transition the same pending row to `RUNNING`.
+- Workers claim only as many jobs as their execution pools can accept. MySQL skips rows locked by other workers. SQLite uses a conditional update.
+- Each running job has a database lease and an ownership token. Workers renew active leases and recover expired jobs. Final status changes require the current token.
 - Failed jobs retry with backoff and become dead letters after the configured attempt limit. Jobs with a failed terminal dependency also move to the dead-letter queue.
-- The default worker is process-local. External queueing or distributed locking is required before horizontal scaling.
+- Workers coordinate across processes that share the same database. Replicas that write one Excel ledger need a shared filesystem that honors file locking and atomic replacement. Email rate limits apply per worker replica. An SMTP call can overlap a replacement worker after lease expiration, and a crash after acceptance can still cause a retry.

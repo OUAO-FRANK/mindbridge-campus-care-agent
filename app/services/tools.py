@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import smtplib
 import ssl
-import threading
 from datetime import datetime, timezone
 from email.message import EmailMessage
+from os import replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
+from filelock import FileLock
 from openpyxl import Workbook, load_workbook
 from sqlalchemy.orm import Session
 
@@ -15,8 +17,6 @@ from app.core.enums import RiskCaseStatus, ToolStatus
 from app.models.entities import AlertRecord, CaseNote, ExcelRecord, PsychologicalReport, RiskCase, UserAccount
 from app.services.skills import MindBridgeSkillLibrary
 
-
-EXCEL_WRITE_LOCK = threading.Lock()
 
 _CASE_TRANSITIONS = {
     RiskCaseStatus.OPEN.value: {RiskCaseStatus.OPEN.value, RiskCaseStatus.ALERT_SENT.value, RiskCaseStatus.ACKNOWLEDGED.value, RiskCaseStatus.RESOLVED.value},
@@ -39,17 +39,22 @@ class ToolOrchestrationService:
 
     def write_excel(self, report: PsychologicalReport) -> ExcelRecord:
         path = Path(self.settings.excel_path)
-        with EXCEL_WRITE_LOCK:
+        workbook_path = path.resolve()
+        workbook_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = workbook_path.with_name(f"{workbook_path.name}.lock")
+        with FileLock(lock_path).acquire(timeout=30, poll_interval=0.01):
             existing = (
                 self.db.query(ExcelRecord)
                 .filter(ExcelRecord.report_id == report.id, ExcelRecord.status == ToolStatus.SUCCESS.value)
+                .with_for_update()
                 .first()
             )
             if existing is not None:
+                self.db.commit()
                 return existing
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if path.exists():
-                workbook = load_workbook(path)
+            if workbook_path.exists():
+                with workbook_path.open("rb") as source:
+                    workbook = load_workbook(source)
                 sheet = workbook.active
             else:
                 workbook = Workbook()
@@ -61,13 +66,25 @@ class ToolOrchestrationService:
                 if not any(existing_id == report.id for (existing_id,) in rows):
                     sheet.append([report.id, report.risk_level, report.emotion, report.confidence, report.summary, report.created_at.isoformat()])
                     sheet.cell(row=sheet.max_row, column=5).data_type = "s"
-                    workbook.save(path)
+                    self._save_workbook(workbook, workbook_path)
             finally:
                 workbook.close()
             record = ExcelRecord(report_id=report.id, file_path=str(path), status=ToolStatus.SUCCESS.value, message="Excel 台账已写入")
             self.db.add(record)
             self.db.commit()
             return record
+
+    @staticmethod
+    def _save_workbook(workbook: Workbook, path: Path) -> None:
+        staging_path = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as output:
+                staging_path = Path(output.name)
+                workbook.save(output)
+            replace(staging_path, path)
+        finally:
+            if staging_path is not None:
+                staging_path.unlink(missing_ok=True)
 
     def create_case(self, report: PsychologicalReport) -> RiskCase:
         existing = self.db.query(RiskCase).filter(RiskCase.report_id == report.id).first()

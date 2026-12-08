@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from functools import cached_property
@@ -195,7 +196,10 @@ class UnderstandingAgent(BaseAutonomousAgent):
             messages.insert(1, AiMessage(
                 role="system", content=f"{self.profile.system_prompt}\n私有记忆：\n{memory_context or '无'}",
             ))
-            return IntentType(self.client().complete(messages).strip().upper())
+            value = self.client().complete(messages).strip()
+            if value.startswith('"'):
+                value = json.loads(value)
+            return IntentType(value.strip().upper())
         except Exception:
             pass
         return IntentType.CONSULT if has_consult_signal(lowered) else IntentType.CHAT

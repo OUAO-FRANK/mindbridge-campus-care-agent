@@ -96,10 +96,11 @@ class ReleaseBoundaryTests(unittest.TestCase):
             )
             session.add(job)
             session.commit()
-            worker = ToolQueueWorker.__new__(ToolQueueWorker)
+            worker = ToolQueueWorker(Settings(_env_file=None))
+            self.addCleanup(worker.stop)
 
-            self.assertTrue(worker._claim_job(session, job.id))
-            self.assertFalse(worker._claim_job(session, job.id))
+            self.assertEqual(len(worker._claim_jobs(session, ToolJob.id == job.id, 1)), 1)
+            self.assertEqual(worker._claim_jobs(session, ToolJob.id == job.id, 1), [])
         finally:
             session.close()
             engine.dispose()

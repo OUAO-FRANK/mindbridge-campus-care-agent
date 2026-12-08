@@ -68,9 +68,10 @@ class AiServiceError(RuntimeError):
 
 
 class AiClient:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, ollama_completion_schema: dict | None = None):
         self.settings = settings
         self.provider = settings.ai_provider.strip().lower()
+        self.ollama_completion_schema = ollama_completion_schema
 
     def complete(self, messages: list[AiMessage]) -> str:
         request = self._request(messages, stream=False)
@@ -97,9 +98,12 @@ class AiClient:
             return
         url, payload, headers = request
         async with httpx.AsyncClient(timeout=60) as client:
+            needs_reply_recovery = False
             async with client.stream("POST", url, headers=headers, json=payload) as response:
                 response.raise_for_status()
                 completed = False
+                saw_thinking = False
+                saw_reply = False
                 async for frame in self._frames(response):
                     if frame == "[DONE]":
                         return
@@ -110,11 +114,16 @@ class AiClient:
                         message = data.get("message") or {}
                         if not isinstance(message, dict):
                             raise AiServiceError("Invalid Ollama message")
+                        saw_thinking = saw_thinking or bool(message.get("thinking"))
                         token = message.get("content")
                         if isinstance(token, str) and token:
+                            saw_reply = saw_reply or bool(token.strip())
                             yield token
                         if data.get("done"):
-                            return
+                            if data.get("done_reason") != "length" or saw_reply or not saw_thinking:
+                                return
+                            needs_reply_recovery = True
+                            break
                         continue
                     choices = data.get("choices") or []
                     if not isinstance(choices, list):
@@ -130,8 +139,40 @@ class AiClient:
                         if isinstance(token, str) and token:
                             yield token
                         completed = completed or bool(choice.get("finish_reason"))
-                if not completed:
+                if not completed and not needs_reply_recovery:
                     raise AiServiceError("Provider stream ended before completion")
+            if needs_reply_recovery:
+                yield await self._recover_ollama_reply(client, url, payload)
+
+    @staticmethod
+    async def _recover_ollama_reply(client: httpx.AsyncClient, url: str, payload: dict) -> str:
+        # Ollama counts hidden thinking against the same limit as the visible reply.
+        instruction = "请用 JSON 直接回答最后一条学生消息。将回答放在 reply 字段。"
+        messages = payload["messages"].copy()
+        if messages and messages[0]["role"] == "system":
+            messages[0] = {**messages[0], "content": f"{messages[0]['content']}\n{instruction}"}
+        else:
+            messages.insert(0, {"role": "system", "content": instruction})
+        response = await client.post(url, json={
+            **payload,
+            "messages": messages,
+            "stream": False,
+            "think": False,
+            "format": {
+                "type": "object",
+                "properties": {"reply": {"type": "string", "minLength": 1}},
+                "required": ["reply"],
+                "additionalProperties": False,
+            },
+        })
+        response.raise_for_status()
+        try:
+            reply = json.loads(response.json()["message"]["content"])["reply"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AiServiceError("Invalid structured Ollama reply") from exc
+        if not isinstance(reply, str) or not reply.strip() or "<think>" in reply.lower() or "</think>" in reply.lower():
+            raise AiServiceError("Invalid structured Ollama reply content")
+        return reply
 
     async def _frames(self, response: httpx.Response) -> AsyncIterator[str]:
         if self.provider == "ollama":
@@ -158,6 +199,9 @@ class AiClient:
         if self.provider == "ollama":
             payload["model"] = settings.ollama_model
             payload["options"] = {"temperature": settings.ai_temperature, "num_predict": settings.ai_max_tokens}
+            if not stream and self.ollama_completion_schema is not None:
+                # A grammar keeps hidden reasoning out of internal structured completions.
+                payload.update(format=self.ollama_completion_schema, think=False)
             return f"{settings.ollama_base_url.rstrip('/')}/api/chat", payload, {}
         base_url, model, api_key = (
             (settings.deepseek_base_url, settings.deepseek_model, settings.deepseek_api_key)
