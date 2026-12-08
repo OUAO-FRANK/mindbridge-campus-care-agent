@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.agents.result import AgentRunResult
+from app.core.enums import RiskLevel
 from app.models.entities import AgentRunTrace, ChatSession, UserAccount
 
 
@@ -32,23 +33,22 @@ class AgentTraceService:
             .filter(AgentRunTrace.user_id == user.id, AgentRunTrace.turn_id == turn_id)
             .first()
         )
-        if existing is not None:
+        if existing is not None and (
+            agent_run.risk_level != RiskLevel.HIGH or existing.risk_level == RiskLevel.HIGH.value
+        ):
             return existing
-        trace = AgentRunTrace(
-            user_id=user.id,
-            session_id=session.id,
-            report_id=report_id,
-            turn_id=turn_id,
-            intent=agent_run.intent.value,
-            risk_level=agent_run.risk_level.value,
-            original_input=original_input,
-            sanitized_input=sanitized_input,
-            memory_brief=memory_brief,
-            agent_steps_json=_json(_agent_steps_with_collaboration(agent_run)),
-            retrieved_knowledge_json=_json(agent_run.retrieved_knowledge),
-            response_messages_json=_json(agent_run.response_messages),
-            assessment_json=_json(agent_run.assessment or {}),
+        trace = existing or AgentRunTrace(
+            user_id=user.id, session_id=session.id, turn_id=turn_id, original_input=original_input,
         )
+        trace.report_id = report_id
+        trace.intent = agent_run.intent.value
+        trace.risk_level = agent_run.risk_level.value
+        trace.sanitized_input = sanitized_input
+        trace.memory_brief = memory_brief
+        trace.agent_steps_json = _json(_agent_steps_with_collaboration(agent_run))
+        trace.retrieved_knowledge_json = _json(agent_run.retrieved_knowledge)
+        trace.response_messages_json = _json(agent_run.response_messages)
+        trace.assessment_json = _json(agent_run.assessment or {})
         self.db.add(trace)
         self.db.commit()
         self.db.refresh(trace)

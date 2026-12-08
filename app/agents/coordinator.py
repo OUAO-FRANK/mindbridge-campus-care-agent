@@ -15,6 +15,7 @@ from app.agents.events import (
 from app.agents.registry import AgentCapability, AgentRegistry
 from app.core.config import Settings
 from app.core.enums import IntentType, RiskLevel
+from app.services.ai import has_high_risk_signal
 
 
 class EventDrivenCoordinator:
@@ -105,26 +106,28 @@ class EventDrivenCoordinator:
             task_id="task:assess-safety",
             title="Assess safety risk",
             capability=AgentCapability.SAFETY,
-            priority=TaskPriority.CRITICAL if _hard_high_risk(board.user_input) else TaskPriority.HIGH,
+            priority=TaskPriority.CRITICAL if has_high_risk_signal(board.user_input) else TaskPriority.HIGH,
             condition=board.user_input != "",
         )
         intent = _intent_value(board)
         risk = _risk_value(board)
-        needs_context = intent in {IntentType.CONSULT, IntentType.RISK} or risk in {RiskLevel.MEDIUM, RiskLevel.HIGH}
+        needs_context = risk != RiskLevel.HIGH and (
+            intent in {IntentType.CONSULT, IntentType.RISK} or risk == RiskLevel.MEDIUM
+        )
         board = self._ensure_task_for_missing_artifact(
             board,
             artifact_kind="context",
             task_id="task:gather-context",
             title="Gather contextual evidence",
             capability=AgentCapability.CONTEXT,
-            priority=TaskPriority.CRITICAL if risk == RiskLevel.HIGH else TaskPriority.NORMAL,
-            condition=needs_context,
+            priority=TaskPriority.NORMAL,
+            condition=needs_context and board.latest_artifact("risk") is not None,
         )
         has_response = board.latest_artifact("response_proposal") is not None
         can_request_response = force_response or (
             board.latest_artifact("intent") is not None
             and board.latest_artifact("risk") is not None
-            and (not needs_context or board.latest_artifact("context") is not None or risk == RiskLevel.HIGH)
+            and (not needs_context or board.latest_artifact("context") is not None)
         )
         board = self._ensure_task_for_missing_artifact(
             board,
@@ -252,7 +255,7 @@ def _intent_value(board: CollaborationBlackboard) -> IntentType:
             return IntentType(str(artifact.payload.get("intent", IntentType.CHAT.value)).upper())
         except ValueError:
             return IntentType.CHAT
-    if _hard_high_risk(board.user_input):
+    if has_high_risk_signal(board.user_input):
         return IntentType.RISK
     return IntentType.CHAT
 
@@ -270,8 +273,3 @@ def _risk_value(board: CollaborationBlackboard) -> RiskLevel:
     if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
         return RiskLevel.HIGH
     return highest
-
-
-def _hard_high_risk(text: str) -> bool:
-    lowered = (text or "").lower()
-    return any(word in lowered for word in ["自杀", "自残", "不想活", "结束生命", "伤害自己", "轻生", "suicide", "kill myself", "self harm"])

@@ -82,6 +82,8 @@ class RedisShortTermMemoryStore:
         return messages
 
     def _connect(self):
+        if not self.settings.redis_url:
+            return None
         try:
             redis_module = import_module("redis")
         except ModuleNotFoundError as exc:

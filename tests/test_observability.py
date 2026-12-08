@@ -172,6 +172,7 @@ class ChatMetaTests(unittest.IsolatedAsyncioTestCase):
             ],
             retrieved_knowledge=[SearchResult(1, "exam-season-guidance.md", "先保证规律睡眠。", 0.9)],
             response_messages=[AiMessage(role="user", content="hello")],
+            risk_level=None,
             tool_plan=SimpleNamespace(report_id=None),
         )
         harness = SimpleNamespace(

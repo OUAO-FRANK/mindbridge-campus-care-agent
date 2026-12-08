@@ -43,14 +43,18 @@ def evaluate() -> dict:
 
 
 def evaluate_case(service: KnowledgeService, case: dict, top_k: int) -> dict:
+    if not case.get("expectedSources"):
+        raise ValueError(f"RAG case {case.get('id', '<unknown>')} must label at least one expected source")
     retrieved = service.retrieve(case["question"], top_k)
-    expected_sources = {source.lower() for source in case.get("expectedSources", [])}
-    expected_terms = [term.lower() for term in case.get("expectedTerms", [])]
+    expected_sources = {source.casefold() for source in case["expectedSources"]}
+    observed_sources = set()
     items = []
     first_rank = 0
     relevant_count = 0
     for index, item in enumerate(retrieved, start=1):
-        relevant = is_relevant(item.source, item.content, expected_sources, expected_terms)
+        source = item.source.casefold()
+        relevant = source in expected_sources and source not in observed_sources
+        observed_sources.add(source)
         if relevant:
             relevant_count += 1
             if first_rank == 0:
@@ -72,31 +76,17 @@ def evaluate_case(service: KnowledgeService, case: dict, top_k: int) -> dict:
         "retrieved": items,
         "hit": hit,
         "firstRelevantRank": first_rank,
-        "recallAtK": 1.0 if hit else 0.0,
+        "recallAtK": relevant_count / len(expected_sources) if expected_sources else 0.0,
         "precisionAtK": relevant_count / top_k if top_k > 0 else 0.0,
         "reciprocalRank": 1.0 / first_rank if hit else 0.0,
-        "ndcgAtK": ndcg(items),
+        "ndcgAtK": ndcg(items, min(top_k, len(expected_sources))),
     }
 
 
-def is_relevant(source: str, content: str, expected_sources: set[str], expected_terms: list[str]) -> bool:
-    if source.lower() in expected_sources:
-        return True
-    lower = content.lower()
-    return any(len(term) >= 2 and term in lower for term in expected_terms)
-
-
-def ndcg(items: list[dict]) -> float:
-    dcg = 0.0
-    relevant = 0
-    for index, item in enumerate(items):
-        if item["relevant"]:
-            relevant += 1
-            dcg += 1.0 / math.log(index + 2.0)
-    if relevant == 0:
-        return 0.0
-    ideal = sum(1.0 / math.log(index + 2.0) for index in range(relevant))
-    return dcg / ideal
+def ndcg(items: list[dict], ideal_relevant: int) -> float:
+    dcg = sum(1.0 / math.log2(item["rank"] + 1) for item in items if item["relevant"])
+    ideal = sum(1.0 / math.log2(rank + 1) for rank in range(1, ideal_relevant + 1))
+    return dcg / ideal if ideal else 0.0
 
 
 if __name__ == "__main__":

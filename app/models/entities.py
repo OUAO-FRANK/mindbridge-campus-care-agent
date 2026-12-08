@@ -77,6 +77,13 @@ class KnowledgeChunk(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 
+class KnowledgeRevision(Base):
+    __tablename__ = "knowledge_revision"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    token: Mapped[str] = mapped_column(String(32))
+
+
 class PsychologicalReport(Base):
     __tablename__ = "psychological_reports"
     __table_args__ = (UniqueConstraint("user_id", "turn_id", name="uq_report_user_turn"),)

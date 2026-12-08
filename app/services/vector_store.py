@@ -12,7 +12,7 @@ from app.models.entities import KnowledgeChunk
 
 
 PRIMARY_RETRIEVAL_LABEL = "Chroma vector + BM25 hybrid + local reranker"
-FALLBACK_RETRIEVAL_LABEL = "local BM25 + hybrid_score reranker"
+FALLBACK_RETRIEVAL_LABEL = "local BM25 + lexical reranker"
 
 
 class VectorStoreUnavailable(RuntimeError):
@@ -45,22 +45,25 @@ class ChromaKnowledgeStore:
             return
         try:
             import chromadb
-        except ImportError as exc:
+            from chromadb.config import Settings as ChromaSettings
+
+            self.persist_dir = self._resolve_path(settings.chroma_persist_dir)
+            self.persist_dir.mkdir(parents=True, exist_ok=True)
+            self.client = chromadb.PersistentClient(
+                path=str(self.persist_dir), settings=ChromaSettings(anonymized_telemetry=False)
+            )
+            self.collection = self.client.get_or_create_collection(
+                name=settings.chroma_collection_name,
+                embedding_function=None,
+                metadata={"hnsw:space": "cosine", "embedding_model": settings.openai_embedding_model},
+            )
+        except Exception as exc:
+            self.error = f"Chroma 初始化失败 ({type(exc).__name__})"
             if settings.knowledge_vector_required:
-                raise VectorStoreUnavailable("缺少 chromadb 依赖，无法启用 Chroma + text-embedding-3-small 主检索方案") from exc
-            self.error = f"缺少 chromadb 依赖，Chroma + text-embedding-3-small 不可用，已回退到{FALLBACK_RETRIEVAL_LABEL}"
+                raise VectorStoreUnavailable(self.error) from exc
             return
 
-        persist_dir = self._resolve_path(settings.chroma_persist_dir)
-        persist_dir.mkdir(parents=True, exist_ok=True)
-        self.persist_dir = persist_dir
-        self.client = chromadb.PersistentClient(path=str(persist_dir))
-        self.collection = self.client.get_or_create_collection(
-            name=settings.chroma_collection_name,
-            embedding_function=None,
-            metadata={"hnsw:space": "cosine", "embedding_model": settings.openai_embedding_model},
-        )
-        self.can_embed = settings.knowledge_vector_enabled
+        self.can_embed = True
 
     def upsert_chunks(self, chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> int:
         rows = [chunk for chunk in chunks if chunk.id is not None and chunk.content.strip()]
@@ -84,10 +87,14 @@ class ChromaKnowledgeStore:
             self.collection.delete(ids=stale_ids)
         return self.upsert_chunks(chunks, embeddings)
 
-    def has_exact_chunk_ids(self, chunks: list[KnowledgeChunk]) -> bool:
-        valid_ids = {self._id(int(chunk.id)) for chunk in chunks if chunk.id is not None}
-        current_ids = set(self.collection.get().get("ids", []))
-        return current_ids == valid_ids
+    def matches_chunks(self, chunks: list[KnowledgeChunk]) -> bool:
+        expected = {self._id(chunk.id): (chunk.source, chunk.source_index, chunk.content) for chunk in chunks}
+        stored = self.collection.get(include=["documents", "metadatas"])
+        actual = {
+            key: (metadata.get("source"), metadata.get("source_index"), content)
+            for key, content, metadata in zip(stored["ids"], stored["documents"] or [], stored["metadatas"] or [])
+        }
+        return actual == expected
 
     def delete_source(self, source: str) -> None:
         if not self.can_embed:

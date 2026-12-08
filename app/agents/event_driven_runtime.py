@@ -26,7 +26,8 @@ from app.models.entities import ChatSession, UserAccount
 from app.schemas.dtos import AiMessage
 from app.services.agent_models import AgentModelRegistry
 from app.services.ai import AiClient, PromptTemplates
-from app.services.knowledge import KnowledgeService, SearchResult
+from app.services.assessment import hard_risk_assessment
+from app.services.knowledge import SearchResult
 from app.services.memory import RedisShortTermMemoryStore
 
 
@@ -44,7 +45,6 @@ class EventDrivenAgentRuntimeService:
         self.db = db
         self.settings = settings
         self.ai = AiClient(settings)
-        self.knowledge = KnowledgeService(db, settings)
         self.memory = RedisShortTermMemoryStore(settings)
         self.model_registry = AgentModelRegistry(settings)
         self.private_memory = AgentPrivateMemory(settings)
@@ -59,7 +59,6 @@ class EventDrivenAgentRuntimeService:
             model_registry=self.model_registry,
             memory=self.memory,
             private_memory=self.private_memory,
-            knowledge=self.knowledge,
         )
         coordinator_agent = CoordinatorAgent(services)
         agents = [
@@ -89,9 +88,12 @@ class EventDrivenAgentRuntimeService:
     def _to_result(self, board: CollaborationBlackboard, user: UserAccount) -> AgentRunResult:
         intent = self._select_intent(board)
         risk = self._select_risk(board)
+        hard_risk = hard_risk_assessment(board.user_input)
+        if hard_risk:
+            intent, risk = IntentType.RISK, RiskLevel.HIGH
         context = board.latest_artifact("context")
         risk_artifact = board.latest_artifact("risk")
-        accepted = board.accepted_artifact() or board.latest_artifact("response_proposal")
+        accepted = board.accepted_artifact()
         memory_brief = "无相关历史记忆。"
         retrieved: list[SearchResult] = []
         response_messages: list[AiMessage] = []
@@ -102,7 +104,7 @@ class EventDrivenAgentRuntimeService:
             response_messages = accepted.payload.get("messages") or []
         if not response_messages:
             response_messages = self._fallback_messages(intent, risk, user.display_name, board.model_input)
-        assessment = risk_artifact.payload.get("assessment") if risk_artifact else None
+        assessment = hard_risk or (risk_artifact.payload.get("assessment") if risk_artifact else None)
         return AgentRunResult(
             intent=intent,
             risk_level=risk,
