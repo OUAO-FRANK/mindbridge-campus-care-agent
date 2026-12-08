@@ -1,8 +1,5 @@
-const AUTH_KEY = "mindbridge.auth";
-
 const state = {
   profile: null,
-  modelName: "mock",
   dashboard: {
     reports: [],
     cases: [],
@@ -12,7 +9,11 @@ const state = {
     toolJobs: [],
     toolAudits: []
   },
-  selectedTraceId: null
+  selectedTraceId: null,
+  selectedSessionId: null,
+  dashboardRequest: null,
+  conversationRequest: null,
+  knowledgeRequest: null
 };
 
 const els = {
@@ -57,55 +58,12 @@ const els = {
   conversationDetail: document.querySelector("#conversationDetail"),
   knowledgeState: document.querySelector("#knowledgeState"),
   knowledgeUploadForm: document.querySelector("#knowledgeUploadForm"),
+  knowledgeUpload: document.querySelector("#knowledgeUpload"),
   knowledgeFile: document.querySelector("#knowledgeFile"),
   knowledgeUploadState: document.querySelector("#knowledgeUploadState"),
   rebuildVector: document.querySelector("#rebuildVector"),
   backupVector: document.querySelector("#backupVector")
 };
-
-function readAuth() {
-  try {
-    return JSON.parse(sessionStorage.getItem(AUTH_KEY) || "null");
-  } catch {
-    return null;
-  }
-}
-
-function clearAuth() {
-  sessionStorage.removeItem(AUTH_KEY);
-}
-
-function authHeader() {
-  const auth = readAuth();
-  if (!auth?.token) {
-    window.location.replace("/");
-    return "";
-  }
-  return `Basic ${auth.token}`;
-}
-
-async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}), Authorization: authHeader() };
-  const response = await fetch(path, { ...options, headers });
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `${response.status} ${response.statusText}`);
-  }
-  return response;
-}
-
-function setPill(el, text, tone = "ok") {
-  el.textContent = text;
-  el.className = `pill ${tone}`;
-}
-
-function isAdmin(profile) {
-  return profile.roles?.some((role) => role.authority === "ROLE_ADMIN");
-}
-
-function displayModel(model) {
-  return (model || "").includes("mindbridge-qwen2.5-7b-ft") ? "微调 Qwen2.5-7B" : model;
-}
 
 function displayTime(value) {
   return value ? new Date(value).toLocaleString() : "";
@@ -141,7 +99,7 @@ async function updateCase(caseId, action) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ actor, note: "" })
     });
-    await loadDashboard();
+    await loadAdminDashboard();
   } catch (error) {
     window.alert(`操作失败：${error.message}`);
   }
@@ -153,16 +111,6 @@ function roleLabel(role) {
   if (value === "ASSISTANT") return "MindBridge";
   if (value === "SYSTEM") return "系统";
   return role || "未知角色";
-}
-
-async function checkHealth() {
-  try {
-    const response = await fetch("/actuator/health");
-    const body = await response.json();
-    setPill(els.serviceState, body.status === "UP" ? "服务正常" : "服务异常", body.status === "UP" ? "ok" : "danger");
-  } catch {
-    setPill(els.serviceState, "后端未连接", "warn");
-  }
 }
 
 async function loadProfile() {
@@ -183,37 +131,20 @@ async function loadProfile() {
   }
 }
 
-async function loadAgentStatus() {
-  const response = await api("/api/agent/status");
-  const status = await response.json();
-  state.modelName = status.model || "mock";
-  if (status.realModelEnabled) {
-    setPill(els.modelState, `${status.provider} / ${displayModel(state.modelName)}`, "ok");
-  } else {
-    setPill(els.modelState, "mock 演示", "warn");
-  }
-}
-
 async function loadAdminDashboard() {
+  state.dashboardRequest?.abort();
+  const controller = new AbortController();
+  state.dashboardRequest = controller;
   els.refreshAdmin.disabled = true;
   els.refreshAdmin.textContent = "刷新中";
   try {
-    const [reportsRes, casesRes, excelRes, alertsRes, tracesRes, toolJobsRes, toolAuditsRes] = await Promise.all([
-      api("/api/admin/reports"),
-      api("/api/admin/cases"),
-      api("/api/admin/excel-records"),
-      api("/api/admin/alerts"),
-      api("/api/admin/agent-traces"),
-      api("/api/admin/tool-jobs"),
-      api("/api/admin/tool-audits")
-    ]);
-    const reports = await reportsRes.json();
-    const cases = await casesRes.json();
-    const excel = await excelRes.json();
-    const alerts = await alertsRes.json();
-    const traces = await tracesRes.json();
-    const toolJobs = await toolJobsRes.json();
-    const toolAudits = await toolAuditsRes.json();
+    const [reports, cases, excel, alerts, traces, toolJobs, toolAudits] = await Promise.all([
+      "reports", "cases", "excel-records", "alerts", "agent-traces", "tool-jobs", "tool-audits"
+    ].map(async (resource) => {
+      const response = await api(`/api/admin/${resource}`, { signal: controller.signal });
+      return response.json();
+    }));
+    if (controller.signal.aborted) return;
     state.dashboard = { reports, cases, excel, alerts, traces, toolJobs, toolAudits };
 
     const highRisk = reports.filter((item) => item.riskLevel === "HIGH").length;
@@ -231,24 +162,26 @@ async function loadAdminDashboard() {
     els.metricExcelMeta.textContent = `成功 ${excelSuccess}`;
     els.metricAlertsMeta.textContent = `发送成功 ${alertSuccess}`;
     els.lastUpdated.textContent = `更新于 ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}`;
-    els.casesCount.textContent = `${cases.length} 个个案`;
     els.reportsCount.textContent = `${reports.length} 条报告`;
     els.excelCount.textContent = `${excel.length} 条`;
     els.alertCount.textContent = `${alerts.length} 条`;
 
     renderTrend(reports);
     renderAnalytics(reports, excel, alerts);
-    renderCases(filteredCases());
+    renderFilteredCases();
     renderReports(reports);
     renderToolRecords(els.excelRecords, excel, "excel");
     renderToolRecords(els.alertRecords, alerts, "alert");
     renderTraceList();
     renderTraceDetail();
   } catch (error) {
-    els.lastUpdated.textContent = `刷新失败：${error.message}`;
+    if (!controller.signal.aborted) els.lastUpdated.textContent = `刷新失败：${error.message}`;
   } finally {
-    els.refreshAdmin.disabled = false;
-    els.refreshAdmin.textContent = "刷新数据";
+    if (state.dashboardRequest === controller) {
+      state.dashboardRequest = null;
+      els.refreshAdmin.disabled = false;
+      els.refreshAdmin.textContent = "刷新";
+    }
   }
 }
 
@@ -263,14 +196,28 @@ function filteredCases() {
   });
 }
 
+function renderFilteredCases() {
+  const cases = filteredCases();
+  const total = state.dashboard.cases.length;
+  const count = cases.length === total ? total : `${cases.length} / ${total}`;
+  els.casesCount.textContent = `${count} 个个案`;
+  renderCases(cases);
+}
+
 async function loadKnowledgeStatus() {
+  state.knowledgeRequest?.abort();
+  const controller = new AbortController();
+  state.knowledgeRequest = controller;
   try {
-    const response = await api("/api/admin/knowledge/status");
+    const response = await api("/api/admin/knowledge/status", { signal: controller.signal });
     const status = await response.json();
+    if (controller.signal.aborted) return;
     const vector = status.vectorAvailable ? `向量 ${status.vectorChunks ?? 0}` : "向量不可用";
     els.knowledgeState.textContent = `DB ${status.databaseChunks} 片段 · ${vector}`;
   } catch (error) {
-    els.knowledgeState.textContent = `读取失败：${error.message}`;
+    if (!controller.signal.aborted) els.knowledgeState.textContent = `读取失败：${error.message}`;
+  } finally {
+    if (state.knowledgeRequest === controller) state.knowledgeRequest = null;
   }
 }
 
@@ -430,6 +377,7 @@ function filteredTraces() {
 
 function renderTraceList() {
   const traces = filteredTraces();
+  if (!traces.some((trace) => trace.id === state.selectedTraceId)) state.selectedTraceId = null;
   els.traceCount.textContent = `${traces.length} 次`;
   els.traceList.replaceChildren();
   if (!traces.length) {
@@ -443,7 +391,9 @@ function renderTraceList() {
   for (const trace of traces) {
     const card = document.createElement("button");
     card.type = "button";
-    card.className = `trace-card${trace.id === state.selectedTraceId ? " active" : ""}`;
+    card.className = "trace-card";
+    card.dataset.traceId = String(trace.id);
+    updateTraceCard(card);
     card.addEventListener("click", () => selectTrace(trace.id));
 
     const head = document.createElement("div");
@@ -464,20 +414,27 @@ function renderTraceList() {
   }
 }
 
+function updateTraceCard(card) {
+  const active = card.dataset.traceId === String(state.selectedTraceId);
+  card.classList.toggle("active", active);
+  card.setAttribute("aria-pressed", String(active));
+}
+
 function selectTrace(traceId) {
   state.selectedTraceId = traceId;
-  renderTraceList();
+  for (const card of els.traceList.querySelectorAll(".trace-card")) updateTraceCard(card);
   renderTraceDetail();
 }
 
 function selectTraceByReportId(reportId) {
   const trace = state.dashboard.traces.find((item) => String(item.reportId) === String(reportId));
-  if (!trace) {
-    els.traceDetailState.textContent = "该报告暂无运行记录";
-    return;
+  if (trace && els.traceRiskFilter.value !== "ALL" && els.traceRiskFilter.value !== trace.riskLevel) {
+    els.traceRiskFilter.value = "ALL";
+    renderTraceList();
   }
-  selectTrace(trace.id);
-  document.querySelector("#observatoryTitle")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  selectTrace(trace?.id ?? null);
+  if (!trace) els.traceDetailState.textContent = "该报告暂无运行记录";
+  els.traceDetailTitle.focus();
 }
 
 function appendTraceText(container, label, value) {
@@ -684,6 +641,7 @@ function renderReports(reports) {
   for (const item of reports) {
     const card = document.createElement("article");
     card.className = `report risk-${item.riskLevel.toLowerCase()}`;
+    card.classList.toggle("active", Boolean(item.sessionId && item.sessionId === state.selectedSessionId));
     card.dataset.sessionId = item.sessionId;
 
     const head = document.createElement("div");
@@ -724,20 +682,27 @@ function renderReports(reports) {
 }
 
 async function loadConversation(sessionId) {
+  state.conversationRequest?.abort();
+  state.conversationRequest = null;
+  state.selectedSessionId = sessionId || null;
+  for (const card of els.reports.querySelectorAll(".report")) {
+    card.classList.toggle("active", card.dataset.sessionId === state.selectedSessionId);
+  }
   if (!sessionId) {
     els.conversationState.textContent = "该报告缺少会话 ID";
+    els.conversationDetail.replaceChildren();
     return;
   }
+  const controller = new AbortController();
+  state.conversationRequest = controller;
   els.conversationState.textContent = "正在读取...";
   els.conversationDetail.innerHTML = `<div class="empty small"><strong>加载中</strong><p>正在读取历史消息。</p></div>`;
-  for (const card of els.reports.querySelectorAll(".report")) {
-    card.classList.toggle("active", card.dataset.sessionId === sessionId);
-  }
   try {
-    const response = await api(`/api/admin/conversations/${encodeURIComponent(sessionId)}`);
+    const response = await api(`/api/admin/conversations/${encodeURIComponent(sessionId)}`, { signal: controller.signal });
     const conversation = await response.json();
-    renderConversation(conversation);
+    if (!controller.signal.aborted) renderConversation(conversation);
   } catch (error) {
+    if (controller.signal.aborted) return;
     els.conversationState.textContent = "读取失败";
     els.conversationDetail.innerHTML = "";
     const empty = document.createElement("div");
@@ -748,6 +713,8 @@ async function loadConversation(sessionId) {
     detail.textContent = error.message;
     empty.append(title, detail);
     els.conversationDetail.append(empty);
+  } finally {
+    if (state.conversationRequest === controller) state.conversationRequest = null;
   }
 }
 
@@ -783,6 +750,7 @@ function renderConversation(conversation) {
 
 async function uploadKnowledgeFile(event) {
   event.preventDefault();
+  if (els.knowledgeUpload.disabled) return;
   const file = els.knowledgeFile.files?.[0];
   if (!file) {
     els.knowledgeUploadState.textContent = "请先选择文件";
@@ -790,24 +758,32 @@ async function uploadKnowledgeFile(event) {
   }
   const data = new FormData();
   data.append("file", file);
+  setKnowledgeBusy(true);
   els.knowledgeUploadState.textContent = "正在切分入库...";
   try {
     const response = await api("/api/admin/knowledge/file", { method: "POST", body: data });
     const result = await response.json();
     els.knowledgeUploadState.textContent = `${result.source} 已入库 ${result.chunks} 个片段`;
     els.knowledgeFile.value = "";
-    loadKnowledgeStatus();
+    await loadKnowledgeStatus();
   } catch (error) {
     els.knowledgeUploadState.textContent = `上传失败：${error.message}`;
+  } finally {
+    setKnowledgeBusy(false);
+  }
+}
+
+function setKnowledgeBusy(busy) {
+  for (const control of [els.knowledgeFile, els.knowledgeUpload, els.rebuildVector, els.backupVector]) {
+    control.disabled = busy;
   }
 }
 
 async function runKnowledgeAction(kind) {
+  if (els.knowledgeUpload.disabled) return;
   const isBackup = kind === "backup";
-  const button = isBackup ? els.backupVector : els.rebuildVector;
   const endpoint = isBackup ? "/api/admin/knowledge/backup" : "/api/admin/knowledge/rebuild-vector";
-  const original = button.textContent;
-  button.disabled = true;
+  setKnowledgeBusy(true);
   els.knowledgeUploadState.textContent = isBackup ? "正在备份向量索引..." : "正在重建向量索引...";
   try {
     const response = await api(endpoint, { method: "POST" });
@@ -815,16 +791,18 @@ async function runKnowledgeAction(kind) {
     els.knowledgeUploadState.textContent = isBackup
       ? `备份完成：${result.snapshot}`
       : `重建完成：${result.indexedChunks} 个片段`;
-    loadKnowledgeStatus();
+    await loadKnowledgeStatus();
   } catch (error) {
     els.knowledgeUploadState.textContent = `操作失败：${error.message}`;
   } finally {
-    button.disabled = false;
-    button.textContent = original;
+    setKnowledgeBusy(false);
   }
 }
 
 function logout() {
+  state.dashboardRequest?.abort();
+  state.conversationRequest?.abort();
+  state.knowledgeRequest?.abort();
   clearAuth();
   window.location.assign("/");
 }
@@ -835,29 +813,19 @@ els.refreshAdmin.addEventListener("click", () => {
   loadKnowledgeStatus();
 });
 els.traceRiskFilter.addEventListener("change", () => {
-  const visible = filteredTraces().some((item) => item.id === state.selectedTraceId);
-  if (!visible) state.selectedTraceId = null;
   renderTraceList();
   renderTraceDetail();
 });
-els.caseStatusFilter.addEventListener("change", () => {
-  const visible = filteredCases();
-  els.casesCount.textContent = `${visible.length} / ${state.dashboard.cases.length} 个个案`;
-  renderCases(visible);
-});
-els.caseDateFilter.addEventListener("change", () => {
-  const visible = filteredCases();
-  els.casesCount.textContent = `${visible.length} / ${state.dashboard.cases.length} 个个案`;
-  renderCases(visible);
-});
+els.caseStatusFilter.addEventListener("change", renderFilteredCases);
+els.caseDateFilter.addEventListener("change", renderFilteredCases);
 els.knowledgeUploadForm.addEventListener("submit", uploadKnowledgeFile);
 els.rebuildVector.addEventListener("click", () => runKnowledgeAction("rebuild"));
 els.backupVector.addEventListener("click", () => runKnowledgeAction("backup"));
 
-checkHealth();
+checkHealth(els.serviceState);
 loadProfile().then((profile) => {
   if (!profile) return;
-  loadAgentStatus();
+  loadAgentStatus(els.modelState);
   loadAdminDashboard();
   loadKnowledgeStatus();
 });

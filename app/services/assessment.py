@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 
 from app.core.enums import EmotionLabel, RiskLevel
 from app.schemas.dtos import AiMessage
-from app.services.ai import AiClient, PromptTemplates, has_consult_signal, has_high_risk_signal
+from app.core.ports import ChatProvider
+from app.services.ai import PromptTemplates, has_consult_signal, has_high_risk_signal
+from app.services.privacy import PrivacySanitizer
 
 
 @dataclass
@@ -19,33 +22,52 @@ class PsychologyAssessment:
 
 
 class PsychologicalAssessmentService:
-    def __init__(self, ai: AiClient):
+    def __init__(self, ai: ChatProvider):
         self.ai = ai
 
     def assess(self, text: str, history: list[AiMessage] | None = None) -> PsychologyAssessment:
         hard_risk = hard_risk_assessment(text)
         if hard_risk:
             return hard_risk
+        fallback = heuristic(text)
         try:
             raw = self.ai.complete(PromptTemplates.psychology_prompt(history or [], text))
             start = raw.find("{")
             end = raw.rfind("}")
             data = json.loads(raw[start:end + 1] if start >= 0 and end > start else raw)
-            emotion = EmotionLabel(data.get("emotion", "NORMAL").upper())
-            score = float(data.get("emotionScore", score_for_emotion(emotion)))
-            risk = RiskLevel(data.get("risk", risk_from_score(score).value).upper())
-            confidence = max(0.0, min(1.0, float(data.get("confidence", 0.75))))
-            action_required = str(data.get("actionRequired") or action_for_risk(risk)).upper()
-            score_risk = risk_from_score(score)
-            if risk_order(score_risk) > risk_order(risk):
-                risk = score_risk
-            if emotion == EmotionLabel.HIGH_RISK:
-                risk = RiskLevel.HIGH
-            if risk == RiskLevel.HIGH:
-                action_required = "IMMEDIATE_HUMAN_HANDOFF"
-            return PsychologyAssessment(emotion, score, risk, confidence, data.get("summary", "模型评估结果"), action_required)
         except Exception:
-            return heuristic(text)
+            return fallback
+        if not isinstance(data, dict):
+            return fallback
+        try:
+            emotion = EmotionLabel(str(data.get("emotion", "")).strip().upper())
+        except ValueError:
+            emotion = fallback.emotion
+        score = bounded_number(data.get("emotionScore"), score_for_emotion(emotion), 4.0)
+        try:
+            risk = RiskLevel(str(data.get("risk", "")).strip().upper())
+        except ValueError:
+            risk = fallback.risk
+        risk = max(risk, risk_from_score(score), key=risk_order)
+        if emotion == EmotionLabel.HIGH_RISK:
+            risk = RiskLevel.HIGH
+        confidence = bounded_number(data.get("confidence"), fallback.confidence, 1.0)
+        summary = data.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            summary = fallback.summary
+        summary = PrivacySanitizer().sanitize(summary)[:240]
+        action = "NONE" if risk == RiskLevel.LOW and emotion == EmotionLabel.NORMAL else action_for_risk(risk)
+        return PsychologyAssessment(emotion, score, risk, confidence, summary, action)
+
+
+def bounded_number(value: object, fallback: float, maximum: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return fallback
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return fallback
+    return min(max(number, 0.0), maximum) if math.isfinite(number) else fallback
 
 
 def hard_risk_assessment(text: str) -> PsychologyAssessment | None:

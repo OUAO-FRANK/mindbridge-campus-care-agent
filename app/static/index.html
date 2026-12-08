@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MindBridge 登录</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css?v=role-split-20260617">
 </head>
 <body class="portal-page">
@@ -28,14 +29,14 @@
       <form id="loginForm" class="login-form">
         <label>
           <span>用户名</span>
-          <input id="username" autocomplete="username">
+          <input id="username" autocomplete="username" required>
         </label>
         <label>
           <span>密码</span>
-          <input id="password" type="password" autocomplete="current-password">
+          <input id="password" type="password" autocomplete="current-password" required>
         </label>
-        <button class="primary full" type="submit">登录并进入</button>
-        <p id="loginState" class="hint">演示账号只在本地开发环境启用；生产环境请使用独立账号。</p>
+        <button id="loginButton" class="primary full" type="submit">登录并进入</button>
+        <p id="loginState" class="hint" role="status">演示账号只在本地开发环境启用；生产环境请使用独立账号。</p>
       </form>
     </section>
 
@@ -53,6 +54,7 @@
     </section>
   </main>
 
-  <script src="/app.js?v=release-boundaries-20260913"></script>
+  <script src="/common.js"></script>
+  <script src="/app.js"></script>
 </body>
 </html>

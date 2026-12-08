@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.agents.harness import TurnConflict
+from app.agents.harness import SessionNotFound, TurnConflict
 from app.agents.factory import agent_framework_status
 from app.agents.event_driven_runtime import EventDrivenAgentRuntimeService
 from app.core.config import get_settings
@@ -12,6 +12,7 @@ from app.core.database import get_db, session_scope
 from app.core.security import current_user, require_admin
 from app.models.entities import UserAccount
 from app.schemas.dtos import CaseActionRequest, KnowledgeIngestRequest, KnowledgeIngestResponse, ChatRequest, authority
+from app.services.agent_models import AgentModelRegistry
 from app.services.chat import ChatService
 from app.services.knowledge import KnowledgeService
 from app.services.model_assets import finetuned_model_status
@@ -51,23 +52,24 @@ def chat_stream(
         outcome, session_id = service.prepare(user, request)
     except TurnConflict as exc:
         raise HTTPException(409, str(exc)) from exc
-    return StreamingResponse(service.stream_prepared(user_id, request, outcome, session_id), media_type="text/event-stream")
+    except SessionNotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return StreamingResponse(
+        service.stream_prepared(user_id, request, outcome, session_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/api/agent/status")
 def agent_status(user: Annotated[UserAccount, Depends(current_user)]):
     settings = get_settings()
-    provider = settings.ai_provider.lower()
-    model = {
-        "ollama": settings.ollama_model,
-        "openai": settings.openai_model,
-        "deepseek": settings.deepseek_model,
-    }.get(provider, "mock")
+    output = AgentModelRegistry(settings).profile_for("ResponseAgent")
     framework = agent_framework_status(settings)
     return {
-        "provider": provider,
-        "model": model,
-        "realModelEnabled": provider in {"ollama", "openai", "deepseek"},
+        "provider": output.provider,
+        "model": output.model,
+        "realModelEnabled": output.provider in {"ollama", "openai", "deepseek"},
         "agentFramework": framework,
         "finetunedModel": finetuned_model_status(settings),
         "agents": [
@@ -223,13 +225,22 @@ def backup_knowledge_vector(_: Annotated[UserAccount, Depends(require_admin)], d
 
 
 @router.post("/api/admin/knowledge/file")
-async def ingest_file(
+def ingest_file(
     _: Annotated[UserAccount, Depends(require_admin)],
     db: Annotated[Session, Depends(get_db)],
     file: UploadFile = File(...),
 ):
+    settings = get_settings()
+    max_bytes = settings.knowledge_upload_max_bytes
+    filename = file.filename or "uploaded-file"
+    limit_message = f"知识库文件不能超过 {max_bytes} bytes"
+    if file.size is not None and file.size > max_bytes:
+        raise HTTPException(413, limit_message)
+    data = file.file.read(max(0, max_bytes + 1))
+    if len(data) > max_bytes:
+        raise HTTPException(413, limit_message)
     try:
-        chunks = KnowledgeService(db, get_settings()).ingest_file(file.filename or "uploaded-file", await file.read())
+        chunks = KnowledgeService(db, settings).ingest_file(filename, data)
     except ValueError as exc:
         raise HTTPException(413, str(exc)) from exc
-    return KnowledgeIngestResponse(source=file.filename or "uploaded-file", chunks=chunks)
+    return KnowledgeIngestResponse(source=filename, chunks=chunks)

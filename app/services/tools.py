@@ -38,16 +38,16 @@ class ToolOrchestrationService:
         self.settings = settings
 
     def write_excel(self, report: PsychologicalReport) -> ExcelRecord:
-        existing = (
-            self.db.query(ExcelRecord)
-            .filter(ExcelRecord.report_id == report.id, ExcelRecord.status == ToolStatus.SUCCESS.value)
-            .first()
-        )
-        if existing is not None:
-            return existing
         path = Path(self.settings.excel_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         with EXCEL_WRITE_LOCK:
+            existing = (
+                self.db.query(ExcelRecord)
+                .filter(ExcelRecord.report_id == report.id, ExcelRecord.status == ToolStatus.SUCCESS.value)
+                .first()
+            )
+            if existing is not None:
+                return existing
+            path.parent.mkdir(parents=True, exist_ok=True)
             if path.exists():
                 workbook = load_workbook(path)
                 sheet = workbook.active
@@ -56,12 +56,18 @@ class ToolOrchestrationService:
                 sheet = workbook.active
                 sheet.title = "MindBridge Risk Ledger"
                 sheet.append(["reportId", "riskLevel", "emotion", "confidence", "summary", "createdAt"])
-            sheet.append([report.id, report.risk_level, report.emotion, report.confidence, report.summary, report.created_at.isoformat()])
-            workbook.save(path)
-        record = ExcelRecord(report_id=report.id, file_path=str(path), status=ToolStatus.SUCCESS.value, message="Excel 台账已写入")
-        self.db.add(record)
-        self.db.commit()
-        return record
+            try:
+                rows = sheet.iter_rows(min_row=2, max_col=1, values_only=True)
+                if not any(existing_id == report.id for (existing_id,) in rows):
+                    sheet.append([report.id, report.risk_level, report.emotion, report.confidence, report.summary, report.created_at.isoformat()])
+                    sheet.cell(row=sheet.max_row, column=5).data_type = "s"
+                    workbook.save(path)
+            finally:
+                workbook.close()
+            record = ExcelRecord(report_id=report.id, file_path=str(path), status=ToolStatus.SUCCESS.value, message="Excel 台账已写入")
+            self.db.add(record)
+            self.db.commit()
+            return record
 
     def create_case(self, report: PsychologicalReport) -> RiskCase:
         existing = self.db.query(RiskCase).filter(RiskCase.report_id == report.id).first()
@@ -166,7 +172,7 @@ class ToolOrchestrationService:
                 f"高风险预警邮件未发送：缺少配置 {', '.join(missing)}",
             )
         try:
-            self._send_alert_email(report, case)
+            refused_count = self._send_alert_email(report, case)
         except Exception as exc:
             return self._save_alert(
                 report,
@@ -174,7 +180,10 @@ class ToolOrchestrationService:
                 ToolStatus.FAILED.value,
                 f"高风险预警邮件发送失败：{type(exc).__name__}: {exc}",
             )
-        return self._save_alert(report, recipient, ToolStatus.SUCCESS.value, f"高风险预警邮件已发送：reportId={report.id}")
+        message = f"高风险预警邮件已发送：reportId={report.id}"
+        if refused_count:
+            message += f"，{refused_count} 个收件地址被服务器拒绝"
+        return self._save_alert(report, recipient, ToolStatus.SUCCESS.value, message)
 
     def _save_alert(self, report: PsychologicalReport, recipient: str, status: str, message: str) -> AlertRecord:
         record = AlertRecord(
@@ -205,7 +214,7 @@ class ToolOrchestrationService:
             missing.append("ALERT_EMAIL_TO")
         return missing
 
-    def _send_alert_email(self, report: PsychologicalReport, case: RiskCase | None = None) -> None:
+    def _send_alert_email(self, report: PsychologicalReport, case: RiskCase | None = None) -> int:
         message = EmailMessage()
         message["Subject"] = f"{self.settings.alert_email_subject_prefix} reportId={report.id}"
         message["From"] = self._sender()
@@ -214,26 +223,27 @@ class ToolOrchestrationService:
 
         context = ssl.create_default_context()
         if self.settings.smtp_use_ssl:
-            with smtplib.SMTP_SSL(
+            connection = smtplib.SMTP_SSL(
                 self.settings.smtp_host,
                 self.settings.smtp_port,
                 timeout=self.settings.smtp_timeout_seconds,
                 context=context,
-            ) as server:
-                self._send_message(server, message)
-            return
-
-        with smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=self.settings.smtp_timeout_seconds) as server:
-            server.ehlo()
-            if self.settings.smtp_use_tls:
-                server.starttls(context=context)
-                server.ehlo()
-            self._send_message(server, message)
-
-    def _send_message(self, server: smtplib.SMTP, message: EmailMessage) -> None:
-        if self.settings.smtp_username:
-            server.login(self.settings.smtp_username, self.settings.smtp_password)
-        server.send_message(message)
+            )
+        else:
+            connection = smtplib.SMTP(self.settings.smtp_host, self.settings.smtp_port, timeout=self.settings.smtp_timeout_seconds)
+        refused = None
+        try:
+            with connection as server:
+                if not self.settings.smtp_use_ssl and self.settings.smtp_use_tls:
+                    server.starttls(context=context)
+                if self.settings.smtp_username:
+                    server.login(self.settings.smtp_username, self.settings.smtp_password)
+                refused = server.send_message(message)
+        except OSError:
+            # A failed QUIT does not undo an SMTP server's acceptance of the message.
+            if refused is None:
+                raise
+        return len(refused)
 
     def _email_body(self, report: PsychologicalReport, case: RiskCase | None = None) -> str:
         user = self.db.get(UserAccount, report.user_id)

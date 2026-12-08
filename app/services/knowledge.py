@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import re
+from heapq import nsmallest
 import uuid
 from dataclasses import dataclass, replace
 
@@ -14,7 +15,9 @@ from sqlalchemy.orm import Session
 from app.core.config import Settings
 from app.models.entities import KnowledgeChunk, KnowledgeRevision
 from app.services.lexical_index import KEYWORD_SEPARATOR, Chunk, LexicalIndex, LexicalIndexCache, prepare_text, tokenize
-from app.services.vector_store import FALLBACK_RETRIEVAL_LABEL, PRIMARY_RETRIEVAL_LABEL, ChromaKnowledgeStore
+from app.services.vector_store import (
+    FALLBACK_RETRIEVAL_LABEL, PRIMARY_RETRIEVAL_LABEL, ChromaKnowledgeStore, VectorStoreUnavailable, validated_embedding,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -55,14 +58,14 @@ class KnowledgeService:
         chunks = chunk_text(content, self.settings.knowledge_chunk_size, self.settings.knowledge_chunk_overlap)
         existing = [
             chunk.content
-            for chunk in self.db.query(KnowledgeChunk)
+            for chunk in self.db.query(KnowledgeChunk.content)
             .filter(KnowledgeChunk.source == source)
             .order_by(KnowledgeChunk.source_index.asc())
             .all()
         ]
         if existing == chunks:
             return len(existing)
-        return self.ingest(source, content)
+        return self._replace_source(source, chunks)
 
     def status(self) -> dict:
         vector_chunks = None
@@ -99,8 +102,12 @@ class KnowledgeService:
         if not self.vector_store.can_embed:
             raise RuntimeError(getattr(self.vector_store, "error", "") or "Chroma 向量库不可用")
         rows = self.db.query(KnowledgeChunk).order_by(KnowledgeChunk.source.asc(), KnowledgeChunk.source_index.asc()).all()
-        self._sync_vector_chunks(rows)
-        self.db.commit()
+        try:
+            self._sync_vector_chunks(rows)
+            self.db.commit()
+        except Exception as exc:
+            self.db.rollback()
+            raise VectorStoreUnavailable(f"Chroma 索引重建失败 ({type(exc).__name__})") from exc
         return len(rows)
 
     def backup_vector_index(self) -> str:
@@ -113,18 +120,36 @@ class KnowledgeService:
 
     def ingest(self, source: str, content: str) -> int:
         chunks = chunk_text(content, self.settings.knowledge_chunk_size, self.settings.knowledge_chunk_overlap)
-        self._delete_vector_source(source)
-        self.db.query(KnowledgeChunk).filter(KnowledgeChunk.source == source).delete()
-        rows = []
-        for index, chunk in enumerate(chunks):
-            row = KnowledgeChunk(source=source, source_index=index, content=chunk)
-            self.db.add(row)
-            rows.append(row)
-        self.db.flush()
-        self._index_vector_chunks(rows)
-        self._advance_revision()
-        self.db.commit()
-        return len(chunks)
+        return self._replace_source(source, chunks)
+
+    def _replace_source(self, source: str, chunks: list[str]) -> int:
+        vectors = None
+        if self.vector_store.can_embed:
+            try:
+                vectors = self.vector_store.embed_texts(chunks)
+                if len(vectors) != len(chunks):
+                    raise VectorStoreUnavailable("向量数量与知识分块不匹配")
+            except Exception as exc:
+                vectors = None
+                self._handle_vector_error("embed source", exc)
+        try:
+            self.db.query(KnowledgeChunk).filter_by(source=source).delete()
+            rows = [KnowledgeChunk(source=source, source_index=index, content=text) for index, text in enumerate(chunks)]
+            self.db.add_all(rows)
+            if vectors is not None:
+                self.db.flush()
+                try:
+                    self.vector_store.sync_source(source, rows, vectors)
+                except Exception as exc:
+                    self._handle_vector_error("sync source", exc)
+                else:
+                    self._save_embeddings(rows, vectors)
+            self._advance_revision()
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return len(rows)
 
     def _advance_revision(self) -> None:
         token = uuid.uuid4().hex
@@ -175,8 +200,7 @@ class KnowledgeService:
         query_text = prepare_text(query)
         query_terms = tokenize(query_text)
         scores = index.scores(query_terms)
-        lexical_ids = sorted(scores, key=lambda key: (-scores[key], key))
-        lexical = self._diversify([index.chunks[key] for key in lexical_ids])[:candidate_k]
+        lexical = self._rank_diverse(index.chunks, scores, candidate_k)
         vector = self._retrieve_vector(query, candidate_k, index.chunks)
 
         chunks = {chunk.id: chunk for chunk in [*lexical, *vector]}
@@ -215,24 +239,25 @@ class KnowledgeService:
                 phrase = sum(word in index.text[key] for word in keywords) / max(1, len(keywords))
                 scores[key] = score * 0.65 + cosine * 0.15 + coverage * 0.10 + phrase * 0.10
 
-        ranked = sorted(scores, key=lambda key: (-scores[key], key))
-        selected = self._diversify([chunks[key] for key in ranked])[:top_k]
+        selected = self._rank_diverse(chunks, scores, top_k)
         results = [SearchResult(chunk.id, chunk.source, chunk.content, scores[chunk.id]) for chunk in selected]
         results[0] = replace(results[0], content=index.expanded_content(selected[0]))
         return results
 
     @staticmethod
-    def _diversify(chunks: list[Chunk]) -> list[Chunk]:
-        seen = set()
-        first = []
-        repeated = []
-        for chunk in chunks:
-            if chunk.source in seen:
-                repeated.append(chunk)
-            else:
-                seen.add(chunk.source)
-                first.append(chunk)
-        return first + repeated
+    def _rank_diverse(chunks: dict[int, Chunk], scores: dict[int, float], limit: int) -> list[Chunk]:
+        best_per_source = {}
+        for key, score in scores.items():
+            source = chunks[key].source
+            rank = (-score, key)
+            best = best_per_source.get(source)
+            if best is None or rank < best:
+                best_per_source[source] = rank
+        selected = [key for _, key in nsmallest(limit, best_per_source.values())]
+        if len(selected) < limit:
+            remaining = scores.keys() - set(selected)
+            selected += [key for _, key in nsmallest(limit - len(selected), ((-scores[key], key) for key in remaining))]
+        return [chunks[key] for key in selected]
 
     def _retrieve_vector(self, query: str, top_k: int, chunks: dict[int, Chunk]) -> list[Chunk]:
         if not self.vector_store.can_embed or not chunks:
@@ -270,35 +295,15 @@ class KnowledgeService:
             self.db.rollback()
             self._handle_vector_error("ensure index", exc)
 
-    def _delete_vector_source(self, source: str) -> None:
-        if not self.vector_store.can_embed:
-            return
-        try:
-            self.vector_store.delete_source(source)
-        except Exception as exc:
-            self._handle_vector_error("delete_source", exc)
-
-    def _index_vector_chunks(self, chunks: list[KnowledgeChunk]) -> None:
-        if not chunks or not self.vector_store.can_embed:
-            return
-        try:
-            embeddings = self._embeddings_for_chunks(chunks)
-            for chunk, embedding in zip(chunks, embeddings):
-                chunk.embedding_json = json.dumps(embedding, separators=(",", ":"))
-            self.vector_store.upsert_chunks(chunks, embeddings)
-        except Exception as exc:
-            self._handle_vector_error("index", exc)
-
     def _sync_vector_chunks(self, chunks: list[KnowledgeChunk]) -> None:
-        if not self.vector_store.can_embed:
-            return
-        try:
-            embeddings = self._embeddings_for_chunks(chunks)
-            for chunk, embedding in zip(chunks, embeddings):
-                chunk.embedding_json = json.dumps(embedding, separators=(",", ":"))
-            self.vector_store.sync_chunks(chunks, embeddings)
-        except Exception as exc:
-            self._handle_vector_error("sync", exc)
+        vectors = self._embeddings_for_chunks(chunks)
+        self.vector_store.sync_chunks(chunks, vectors)
+        self._save_embeddings(chunks, vectors)
+
+    @staticmethod
+    def _save_embeddings(chunks: list[KnowledgeChunk], embeddings: list[list[float]]) -> None:
+        for chunk, embedding in zip(chunks, embeddings):
+            chunk.embedding_json = json.dumps(embedding, separators=(",", ":"))
 
     def _embeddings_for_chunks(self, chunks: list[KnowledgeChunk]) -> list[list[float]]:
         embeddings: list[list[float] | None] = []
@@ -315,7 +320,7 @@ class KnowledgeService:
             for index, embedding in zip(missing_indexes, new_embeddings):
                 embeddings[index] = embedding
         resolved = [embedding for embedding in embeddings if embedding is not None]
-        if len(resolved) != len(chunks):
+        if len(resolved) != len(chunks) or len({len(vector) for vector in resolved}) > 1:
             raise ValueError("Embedding response count did not match knowledge chunks.")
         return resolved
 
@@ -323,11 +328,11 @@ class KnowledgeService:
         if self.settings.knowledge_vector_required:
             raise exc
         logger.warning(
-            "%s %s failed; falling back to %s: %s",
+            "%s %s failed (%s); using %s",
             PRIMARY_RETRIEVAL_LABEL,
             action,
+            type(exc).__name__,
             FALLBACK_RETRIEVAL_LABEL,
-            exc,
         )
 
 
@@ -351,11 +356,7 @@ def parse_embedding(raw: str | None) -> list[float] | None:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return None
-    if not isinstance(data, list) or not data:
-        return None
-    if not all(isinstance(item, (int, float)) for item in data):
-        return None
-    return [float(item) for item in data]
+    return validated_embedding(data)
 
 
 def extract_pdf(data: bytes, max_pages: int | None = None) -> str:

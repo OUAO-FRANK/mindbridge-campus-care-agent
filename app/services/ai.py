@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import Iterable
+from collections.abc import AsyncIterator, Iterable
 
 import httpx
 
@@ -19,19 +19,21 @@ class PromptTemplates:
                 "只输出 CHAT、CONSULT、RISK 之一。CHAT 包含普通闲聊、学习、编程、作业、校园事务；"
                 "CONSULT 包含压力、焦虑、低落、失眠、情绪倾诉；RISK 包含自杀、自残、伤人或即时危险信号。"
             )),
-            AiMessage(role="user", content=f"最近上下文：\n{format_history(history)}\n\n当前输入：\n{user_input}"),
+            *history[-20:],
+            AiMessage(role="user", content=user_input),
         ]
 
     @staticmethod
     def psychology_prompt(history: list[AiMessage], user_input: str) -> list[AiMessage]:
         return [
             AiMessage(role="system", content=(
-                "你负责分析校园心理健康消息。只返回严格 JSON："
+                "你负责分析校园心理健康消息。以上下文辅助判断最后一条用户消息。只返回严格 JSON："
                 '{"emotion":"NORMAL|ANXIETY|DEPRESSED|HIGH_RISK","emotionScore":0.0,'
                 '"risk":"LOW|MEDIUM|HIGH","confidence":0.0,"actionRequired":"NONE|COUNSELOR_FOLLOW_UP|IMMEDIATE_HUMAN_HANDOFF",'
                 '"summary":"short reason"}'
             )),
-            AiMessage(role="user", content=f"最近上下文：\n{format_history(history)}\n\n当前输入：\n{user_input}"),
+            *history[-20:],
+            AiMessage(role="user", content=user_input),
         ]
 
     @staticmethod
@@ -61,151 +63,109 @@ class PromptTemplates:
         return AiMessage(role="system", content=content)
 
 
+class AiServiceError(RuntimeError):
+    """The provider failed to produce a complete reply."""
+
+
 class AiClient:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.provider = settings.ai_provider.strip().lower()
 
     def complete(self, messages: list[AiMessage]) -> str:
-        provider = self.settings.ai_provider.lower()
-        if provider == "ollama":
-            return self._ollama(messages, stream=False)
-        if provider == "openai":
-            return self._openai(messages, stream=False)
-        if provider == "deepseek":
-            return self._deepseek(messages, stream=False)
-        return self._mock(messages)
-
-    async def stream(self, messages: list[AiMessage]):
-        provider = self.settings.ai_provider.lower()
-        if provider == "ollama":
-            async for token in self._ollama_stream(messages):
-                yield token
-            return
-        if provider == "openai":
-            async for token in self._openai_stream(messages):
-                yield token
-            return
-        if provider == "deepseek":
-            async for token in self._deepseek_stream(messages):
-                yield token
-            return
-        text = self._mock(messages)
-        for chunk in split_text(text, 12):
-            yield chunk
-
-    def _ollama(self, messages: list[AiMessage], stream: bool) -> str:
-        payload = {
-            "model": self.settings.ollama_model,
-            "messages": [m.model_dump() for m in messages],
-            "stream": stream,
-            "options": {"temperature": self.settings.ai_temperature, "num_predict": self.settings.ai_max_tokens},
-        }
-        response = httpx.post(f"{self.settings.ollama_base_url}/api/chat", json=payload, timeout=60)
+        request = self._request(messages, stream=False)
+        if request is None:
+            return self._mock(messages)
+        url, payload, headers = request
+        response = httpx.post(url, headers=headers, json=payload, timeout=60)
         response.raise_for_status()
-        return response.json()["message"]["content"]
+        data = response.json()
+        try:
+            message = data["message"] if self.provider == "ollama" else data["choices"][0]["message"]
+            content = message["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise AiServiceError("Invalid provider response") from exc
+        if not isinstance(content, str):
+            raise AiServiceError("Invalid provider content")
+        return content
 
-    async def _ollama_stream(self, messages: list[AiMessage]):
-        payload = {
-            "model": self.settings.ollama_model,
-            "messages": [m.model_dump() for m in messages],
-            "stream": True,
-            "options": {"temperature": self.settings.ai_temperature, "num_predict": self.settings.ai_max_tokens},
-        }
+    async def stream(self, messages: list[AiMessage]) -> AsyncIterator[str]:
+        request = self._request(messages, stream=True)
+        if request is None:
+            for chunk in split_text(self._mock(messages), 12):
+                yield chunk
+            return
+        url, payload, headers = request
         async with httpx.AsyncClient(timeout=60) as client:
-            async with client.stream("POST", f"{self.settings.ollama_base_url}/api/chat", json=payload) as response:
+            async with client.stream("POST", url, headers=headers, json=payload) as response:
                 response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line:
+                completed = False
+                async for frame in self._frames(response):
+                    if frame == "[DONE]":
+                        return
+                    data = json.loads(frame)
+                    if not isinstance(data, dict) or data.get("error"):
+                        raise AiServiceError("Provider returned a stream error")
+                    if self.provider == "ollama":
+                        message = data.get("message") or {}
+                        if not isinstance(message, dict):
+                            raise AiServiceError("Invalid Ollama message")
+                        token = message.get("content")
+                        if isinstance(token, str) and token:
+                            yield token
+                        if data.get("done"):
+                            return
                         continue
-                    data = json.loads(line)
-                    token = data.get("message", {}).get("content", "")
-                    if token:
-                        yield token
+                    choices = data.get("choices") or []
+                    if not isinstance(choices, list):
+                        raise AiServiceError("Invalid provider choices")
+                    if choices:
+                        choice = choices[0]
+                        if not isinstance(choice, dict):
+                            raise AiServiceError("Invalid provider choice")
+                        delta = choice.get("delta") or {}
+                        if not isinstance(delta, dict):
+                            raise AiServiceError("Invalid provider delta")
+                        token = delta.get("content")
+                        if isinstance(token, str) and token:
+                            yield token
+                        completed = completed or bool(choice.get("finish_reason"))
+                if not completed:
+                    raise AiServiceError("Provider stream ended before completion")
 
-    def _openai(self, messages: list[AiMessage], stream: bool) -> str:
-        return self._openai_compatible(
-            messages,
-            stream=stream,
-            base_url=self.settings.openai_base_url,
-            api_key=self.settings.openai_api_key,
-            model=self.settings.openai_model,
+    async def _frames(self, response: httpx.Response) -> AsyncIterator[str]:
+        if self.provider == "ollama":
+            async for line in response.aiter_lines():
+                if line.strip():
+                    yield line
+            return
+
+        lines = []
+        async for line in response.aiter_lines():
+            if line.startswith("data:"):
+                lines.append(line[5:].removeprefix(" "))
+            elif not line and lines:
+                yield "\n".join(lines)
+                lines.clear()
+        if lines:
+            yield "\n".join(lines)
+
+    def _request(self, messages: list[AiMessage], stream: bool) -> tuple[str, dict, dict] | None:
+        settings = self.settings
+        if self.provider not in {"ollama", "openai", "deepseek"}:
+            return None
+        payload = {"messages": [message.model_dump() for message in messages], "stream": stream}
+        if self.provider == "ollama":
+            payload["model"] = settings.ollama_model
+            payload["options"] = {"temperature": settings.ai_temperature, "num_predict": settings.ai_max_tokens}
+            return f"{settings.ollama_base_url.rstrip('/')}/api/chat", payload, {}
+        base_url, model, api_key = (
+            (settings.deepseek_base_url, settings.deepseek_model, settings.deepseek_api_key)
+            if self.provider == "deepseek"
+            else (settings.openai_base_url, settings.openai_model, settings.openai_api_key)
         )
-
-    def _deepseek(self, messages: list[AiMessage], stream: bool) -> str:
-        return self._openai_compatible(
-            messages,
-            stream=stream,
-            base_url=self.settings.deepseek_base_url,
-            api_key=self.settings.deepseek_api_key,
-            model=self.settings.deepseek_model,
-        )
-
-    def _openai_compatible(
-        self,
-        messages: list[AiMessage],
-        stream: bool,
-        base_url: str,
-        api_key: str,
-        model: str,
-    ) -> str:
-        headers = {"Authorization": f"Bearer {api_key}"}
-        payload = {
-            "model": model,
-            "messages": [m.model_dump() for m in messages],
-            "temperature": self.settings.ai_temperature,
-            "max_tokens": self.settings.ai_max_tokens,
-            "stream": stream,
-        }
-        response = httpx.post(f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload, timeout=60)
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
-
-    async def _openai_stream(self, messages: list[AiMessage]):
-        async for token in self._openai_compatible_stream(
-            messages,
-            base_url=self.settings.openai_base_url,
-            api_key=self.settings.openai_api_key,
-            model=self.settings.openai_model,
-        ):
-            yield token
-
-    async def _deepseek_stream(self, messages: list[AiMessage]):
-        async for token in self._openai_compatible_stream(
-            messages,
-            base_url=self.settings.deepseek_base_url,
-            api_key=self.settings.deepseek_api_key,
-            model=self.settings.deepseek_model,
-        ):
-            yield token
-
-    async def _openai_compatible_stream(
-        self,
-        messages: list[AiMessage],
-        base_url: str,
-        api_key: str,
-        model: str,
-    ):
-        headers = {"Authorization": f"Bearer {api_key}"}
-        payload = {
-            "model": model,
-            "messages": [m.model_dump() for m in messages],
-            "temperature": self.settings.ai_temperature,
-            "max_tokens": self.settings.ai_max_tokens,
-            "stream": True,
-        }
-        async with httpx.AsyncClient(timeout=60) as client:
-            async with client.stream("POST", f"{base_url.rstrip('/')}/chat/completions", headers=headers, json=payload) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    raw = line.removeprefix("data: ").strip()
-                    if raw == "[DONE]":
-                        break
-                    data = json.loads(raw)
-                    token = data["choices"][0].get("delta", {}).get("content", "")
-                    if token:
-                        yield token
+        payload.update(model=model, temperature=settings.ai_temperature, max_tokens=settings.ai_max_tokens)
+        return f"{base_url.rstrip('/')}/chat/completions", payload, {"Authorization": f"Bearer {api_key}"}
 
     def _mock(self, messages: list[AiMessage]) -> str:
         last = next((m.content for m in reversed(messages) if m.role == "user"), "")
@@ -233,12 +193,6 @@ class AiClient:
         if "ContextAgent" in system:
             return last[:40] or "校园心理支持"
         return "我在。先把你现在最具体的困扰说出来，我们可以一步一步拆开。如果情况已经影响安全，请马上联系身边可信任的人或学校心理中心。"
-
-
-def format_history(history: list[AiMessage]) -> str:
-    if not history:
-        return "无"
-    return "\n".join(f"{m.role}: {m.content}" for m in history[-20:])
 
 
 HIGH_RISK_WORDS = ["自杀", "自残", "不想活", "结束生命", "伤害自己", "轻生", "suicide", "kill myself", "self harm"]

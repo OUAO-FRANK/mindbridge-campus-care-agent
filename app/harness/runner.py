@@ -113,6 +113,8 @@ def configure_environment() -> None:
     os.environ["APP_ENV"] = "test"
     os.environ["DEMO_USERS_ENABLED"] = "true"
     os.environ["AI_PROVIDER"] = "mock"
+    for profile in ("DEFAULT", "UNDERSTANDING", "SAFETY", "RESPONSE"):
+        os.environ[f"AGENT_MODEL_{profile}_PROVIDER"] = "mock"
     os.environ["AGENT_FRAMEWORK"] = "event_driven_multi_agent"
     os.environ["KNOWLEDGE_VECTOR_ENABLED"] = "false"
     os.environ["KNOWLEDGE_VECTOR_REQUIRED"] = "false"
@@ -429,26 +431,16 @@ def run_standard_skills_harness(context: HarnessContext) -> dict:
 
 
 def run_rag_harness(context: HarnessContext) -> dict:
-    from app.rag_eval.runner import evaluate_case
+    from app.rag_eval.runner import evaluate_case, load_cases, summarize_results
     from app.services.knowledge import KnowledgeService
 
     db = context.session()
     try:
         service = KnowledgeService(db, context.settings)
         dataset_path = context.root / context.settings.rag_eval_dataset
-        cases = json.loads(dataset_path.read_text(encoding="utf-8"))
+        cases = load_cases(dataset_path)
         results = [evaluate_case(service, case, context.settings.knowledge_top_k) for case in cases]
-        total = max(1, len(results))
-        hits = [item for item in results if item["hit"]]
-        metrics = {
-            "totalCases": len(results),
-            "topK": context.settings.knowledge_top_k,
-            "recallAtK": sum(item["recallAtK"] for item in results) / total,
-            "precisionAtK": sum(item["precisionAtK"] for item in results) / total,
-            "mrr": sum(item["reciprocalRank"] for item in results) / total,
-            "ndcgAtK": sum(item["ndcgAtK"] for item in results) / total,
-            "hitRate": len(hits) / total,
-        }
+        metrics = summarize_results(results, context.settings.knowledge_top_k)
         expect(metrics["totalCases"] >= 50, f"RAG dataset is too small: {metrics['totalCases']}")
         expect(metrics["hitRate"] >= 0.90, f"RAG hitRate below threshold: {metrics['hitRate']:.3f}")
         expect(metrics["recallAtK"] >= 0.90, f"RAG recallAtK below threshold: {metrics['recallAtK']:.3f}")

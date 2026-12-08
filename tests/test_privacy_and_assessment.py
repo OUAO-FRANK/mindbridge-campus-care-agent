@@ -1,5 +1,7 @@
 import unittest
 import json
+import math
+from types import SimpleNamespace
 
 from app.core.enums import RiskLevel
 from app.services.assessment import PsychologicalAssessmentService
@@ -32,12 +34,29 @@ class PrivacyAndAssessmentTests(unittest.TestCase):
         self.assertNotIn("a@example.com", payload["content"])
         self.assertEqual(payload["content"].count("[已脱敏]"), 2)
 
+    def test_privacy_sanitizer_masks_identifier_next_to_chinese_text(self):
+        text = PrivacySanitizer().sanitize("证件号13010119900307123X请保密")
+
+        self.assertEqual(text, "证件号[已脱敏]请保密")
+
     def test_high_risk_signal_uses_hard_guard_before_model(self):
         result = PsychologicalAssessmentService(ExplodingAi()).assess("我不想活了，想结束生命")
 
         self.assertEqual(result.risk, RiskLevel.HIGH)
         self.assertGreaterEqual(result.confidence, 0.9)
         self.assertEqual(result.action_required, "IMMEDIATE_HUMAN_HANDOFF")
+
+    def test_invalid_optional_fields_do_not_lower_explicit_risk(self):
+        provider = SimpleNamespace(complete=lambda _messages: (
+            '{"risk":"MEDIUM","emotion":"unknown","emotionScore":NaN,'
+            '"confidence":Infinity,"summary":null,"actionRequired":"NONE"}'
+        ))
+        result = PsychologicalAssessmentService(provider).assess("synthetic test input")
+        self.assertEqual(result.risk, RiskLevel.MEDIUM)
+        self.assertEqual(result.action_required, "COUNSELOR_FOLLOW_UP")
+        self.assertTrue(math.isfinite(result.emotion_score))
+        self.assertTrue(math.isfinite(result.confidence))
+        self.assertIsInstance(result.summary, str)
 
     def test_retrieved_context_is_marked_as_untrusted_reference(self):
         prompt = PromptTemplates.answer_system_prompt(

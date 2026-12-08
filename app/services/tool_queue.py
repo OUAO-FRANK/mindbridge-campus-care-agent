@@ -15,7 +15,6 @@ from app.core.config import Settings
 from app.core.database import SessionLocal
 from app.core.enums import RiskLevel, ToolJobKind, ToolJobStatus, ToolStatus
 from app.models.entities import DeadLetterRecord, ExcelRecord, PsychologicalReport, ToolJob
-from app.services.tool_governance import ToolGovernanceService
 from app.services.tools import ToolOrchestrationService
 
 
@@ -114,8 +113,9 @@ class ToolQueueWorker:
         if not self.settings.tool_queue_enabled or self.dispatcher is not None:
             return
         self._recover_running_jobs()
-        self.dispatcher = threading.Thread(target=self._loop, name="mindbridge-tool-dispatcher", daemon=True)
-        self.dispatcher.start()
+        dispatcher = threading.Thread(target=self._loop, name="mindbridge-tool-dispatcher", daemon=True)
+        dispatcher.start()
+        self.dispatcher = dispatcher
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -182,7 +182,12 @@ class ToolQueueWorker:
             if job is None or job.status != ToolJobStatus.RUNNING.value:
                 return
             if not self._dependency_ready(db, job):
-                self._requeue(db, job, self._dependency_wait_reason(job), 2.0)
+                failure_reason = self._dependency_failure(db, job)
+                if failure_reason:
+                    self._dead_letter(db, job, failure_reason)
+                    db.commit()
+                else:
+                    self._requeue(db, job, self._dependency_wait_reason(job), 2.0)
                 return
             if job.kind in {ToolJobKind.RISK_ALERT.value, ToolJobKind.ALERT_SEND.value}:
                 allowed, retry_after = self.email_limiter.allow()
@@ -201,6 +206,7 @@ class ToolQueueWorker:
             db.commit()
         except Exception as exc:
             try:
+                db.rollback()
                 self._fail_or_dead_letter(db, job_id, exc)
             except Exception:
                 logger.exception("Failed to record tool job failure")
@@ -255,6 +261,18 @@ class ToolQueueWorker:
             return "等待风险个案创建成功后再发送预警"
         return "等待 Excel 台账写入成功后再发送预警"
 
+    def _dependency_failure(self, db: Session, job: ToolJob) -> str:
+        if job.depends_on_job_id is not None:
+            dependency = db.get(ToolJob, job.depends_on_job_id)
+            if dependency is None:
+                return f"未找到前置工具任务 {job.depends_on_job_id}"
+        else:
+            kind = ToolJobKind.CASE_CREATE if job.kind == ToolJobKind.ALERT_SEND.value else ToolJobKind.EXCEL_REPORT
+            dependency = db.query(ToolJob).filter_by(report_id=job.report_id, kind=kind.value).first()
+        if dependency is not None and dependency.status == ToolJobStatus.DEAD.value:
+            return f"前置工具任务 {dependency.id} 已进入死信"
+        return ""
+
     def _requeue(self, db: Session, job: ToolJob, reason: str, delay_seconds: float) -> None:
         job.status = ToolJobStatus.PENDING.value
         job.last_error = reason
@@ -265,30 +283,31 @@ class ToolQueueWorker:
 
     def _fail_or_dead_letter(self, db: Session, job_id: int, exc: Exception) -> None:
         job = db.get(ToolJob, job_id)
-        if job is None:
+        if job is None or job.status != ToolJobStatus.RUNNING.value:
             return
         message = f"{type(exc).__name__}: {exc}"
-        job.last_error = message
-        job.updated_at = datetime.now(timezone.utc)
         if job.attempts >= job.max_attempts:
-            job.status = ToolJobStatus.DEAD.value
-            db.add(
-                DeadLetterRecord(
-                    job_id=job.id,
-                    report_id=job.report_id,
-                    kind=job.kind,
-                    reason=message,
-                    payload=json.dumps(
-                        {"reportId": job.report_id, "kind": job.kind, "attempts": job.attempts},
-                        ensure_ascii=False,
-                    ),
-                )
-            )
+            self._dead_letter(db, job, message)
         else:
+            job.last_error = message
+            job.updated_at = datetime.now(timezone.utc)
             job.status = ToolJobStatus.PENDING.value
             job.run_after = datetime.now(timezone.utc) + timedelta(seconds=self.settings.tool_queue_retry_delay_seconds * max(1, job.attempts))
-        db.add(job)
         db.commit()
+
+    def _dead_letter(self, db: Session, job: ToolJob, reason: str) -> None:
+        job.status = ToolJobStatus.DEAD.value
+        job.last_error = reason
+        job.updated_at = datetime.now(timezone.utc)
+        db.add(
+            DeadLetterRecord(
+                job_id=job.id,
+                report_id=job.report_id,
+                kind=job.kind,
+                reason=reason,
+                payload=json.dumps({"reportId": job.report_id, "kind": job.kind, "attempts": job.attempts}),
+            )
+        )
 
     def _recover_running_jobs(self) -> None:
         db = SessionLocal()

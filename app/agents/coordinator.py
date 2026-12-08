@@ -13,6 +13,7 @@ from app.agents.events import (
     TaskPriority,
 )
 from app.agents.registry import AgentCapability, AgentRegistry
+from app.agents.routing import turn_intent, turn_risk
 from app.core.config import Settings
 from app.core.enums import IntentType, RiskLevel
 from app.services.ai import has_high_risk_signal
@@ -57,8 +58,8 @@ class EventDrivenCoordinator:
                 if not candidates:
                     break
             for task, candidate in candidates:
-                current_task = board.tasks.get(task.id, task)
-                board = board.update_task(current_task.claim(candidate.agent.profile.name)).append_event(
+                current_task = board.tasks[task.id].claim(candidate.agent.profile.name)
+                board = board.update_task(current_task).append_event(
                     AgentEvent(
                         type=AgentEventType.TASK_CLAIMED,
                         actor=candidate.agent.profile.name,
@@ -109,8 +110,8 @@ class EventDrivenCoordinator:
             priority=TaskPriority.CRITICAL if has_high_risk_signal(board.user_input) else TaskPriority.HIGH,
             condition=board.user_input != "",
         )
-        intent = _intent_value(board)
-        risk = _risk_value(board)
+        risk = turn_risk(board)
+        intent = turn_intent(board, risk)
         needs_context = risk != RiskLevel.HIGH and (
             intent in {IntentType.CONSULT, IntentType.RISK} or risk == RiskLevel.MEDIUM
         )
@@ -246,30 +247,3 @@ class EventDrivenCoordinator:
         reason = "accepted after autonomous response proposal and SafetyAgent approval"
         self.coordinator_agent.remember_acceptance(response.id, reason)
         return board.accept_final(response.id, self.coordinator_agent.name, reason)
-
-
-def _intent_value(board: CollaborationBlackboard) -> IntentType:
-    artifact = board.latest_artifact("intent")
-    if artifact:
-        try:
-            return IntentType(str(artifact.payload.get("intent", IntentType.CHAT.value)).upper())
-        except ValueError:
-            return IntentType.CHAT
-    if has_high_risk_signal(board.user_input):
-        return IntentType.RISK
-    return IntentType.CHAT
-
-
-def _risk_value(board: CollaborationBlackboard) -> RiskLevel:
-    order = {RiskLevel.LOW: 1, RiskLevel.MEDIUM: 2, RiskLevel.HIGH: 3}
-    highest = RiskLevel.LOW
-    for artifact in board.artifacts_by_kind("risk"):
-        try:
-            risk = RiskLevel(str(artifact.payload.get("risk", RiskLevel.LOW.value)).upper())
-        except ValueError:
-            risk = RiskLevel.LOW
-        if order[risk] > order[highest]:
-            highest = risk
-    if any(event.type == AgentEventType.SAFETY_OVERRIDE for event in board.events):
-        return RiskLevel.HIGH
-    return highest

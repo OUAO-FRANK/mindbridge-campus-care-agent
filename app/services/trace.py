@@ -4,13 +4,16 @@ from __future__ import annotations
 import json
 from dataclasses import asdict, is_dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy.orm import Session
 
 from app.agents.result import AgentRunResult
 from app.core.enums import RiskLevel
 from app.models.entities import AgentRunTrace, ChatSession, UserAccount
+
+
+TraceItem = TypeVar("TraceItem")
 
 
 class AgentTraceService:
@@ -27,12 +30,8 @@ class AgentTraceService:
         memory_brief: str,
         agent_run: AgentRunResult,
         report_id: int | None,
+        existing: AgentRunTrace | None = None,
     ) -> AgentRunTrace:
-        existing = (
-            self.db.query(AgentRunTrace)
-            .filter(AgentRunTrace.user_id == user.id, AgentRunTrace.turn_id == turn_id)
-            .first()
-        )
         if existing is not None and (
             agent_run.risk_level != RiskLevel.HIGH or existing.risk_level == RiskLevel.HIGH.value
         ):
@@ -50,9 +49,25 @@ class AgentTraceService:
         trace.response_messages_json = _json(agent_run.response_messages)
         trace.assessment_json = _json(agent_run.assessment or {})
         self.db.add(trace)
-        self.db.commit()
-        self.db.refresh(trace)
+        self.db.flush()
         return trace
+
+
+def read_trace_items(raw: str, record_type: type[TraceItem]) -> list[TraceItem]:
+    try:
+        rows = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(rows, list):
+        return []
+    items = []
+    for row in rows:
+        if isinstance(row, dict) and "kind" not in row:
+            try:
+                items.append(record_type(**row))
+            except (TypeError, ValueError):
+                continue
+    return items
 
 
 def _json(value: Any) -> str:

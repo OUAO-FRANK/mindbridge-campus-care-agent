@@ -67,8 +67,13 @@ class DeepSeekAiClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_parses_deepseek_sse(self):
         response = FakeStreamResponse([
-            'data: {"choices":[{"delta":{"content":"你"}}]}',
+            ': keepalive',
+            'data:{"choices":[{"delta":{"content":"你"}}]}',
+            '',
             'data: {"choices":[{"delta":{"content":"好"}}]}',
+            '',
+            'data: {"choices":[],"usage":{"completion_tokens":2}}',
+            '',
             "data: [DONE]",
         ])
         client = FakeAsyncClient(response)
@@ -107,6 +112,11 @@ class DeepSeekAgentModelTests(unittest.TestCase):
         self.assertEqual(profile.provider, "deepseek")
         self.assertEqual(profile.model, "deepseek-v4-flash")
         self.assertEqual(client.settings.deepseek_model, "deepseek-v4-flash")
+
+    def test_agent_provider_override_is_case_insensitive(self):
+        settings = Settings(ai_provider="mock", agent_model_response_provider=" OpenAI ")
+        profile = AgentModelRegistry(settings).profile_for("ResponseAgent")
+        self.assertEqual((profile.provider, profile.model), ("openai", settings.openai_model))
 
 
 class DeepSeekAgentStatusTests(unittest.TestCase):

@@ -192,7 +192,13 @@ class CollaborationBlackboard:
         return board
 
     def open_tasks(self) -> list[AgentTask]:
-        return [task for task in self.tasks.values() if task.status == TaskStatus.OPEN]
+        return [
+            task
+            for task in self.tasks.values()
+            if task.status == TaskStatus.OPEN
+            and all(dependency in self.tasks and self.tasks[dependency].status == TaskStatus.CLOSED
+                    for dependency in task.depends_on)
+        ]
 
     def artifacts_by_kind(self, kind: str) -> list[AgentArtifact]:
         return [artifact for artifact in self.artifacts if artifact.kind == kind]

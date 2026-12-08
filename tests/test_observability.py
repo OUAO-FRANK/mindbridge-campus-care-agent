@@ -5,8 +5,13 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import Session
+
 from app.agents.result import AgentStep
 from app.core.config import Settings
+from app.core.database import Base
+from app.models.entities import AgentRunTrace, ChatSession, PsychologicalReport, ToolAuditRecord, UserAccount
 from app.schemas.dtos import AiMessage, ChatRequest
 from app.services.chat import ChatService
 from app.services.knowledge import SearchResult
@@ -85,48 +90,8 @@ class AdminTraceViewTests(unittest.TestCase):
         for field in ["private memory content", "privateMemoryKey", "redis:key", "hidden", "prompt", "messages"]:
             self.assertNotIn(field, serialized)
 
-    def test_report_trace_response_has_no_private_payload_fields(self):
-        row = SimpleNamespace(
-            id=1,
-            user_id=2,
-            session_id=3,
-            report_id=None,
-            intent="CONSULT",
-            risk_level="LOW",
-            sanitized_input="masked input",
-            memory_brief="private memory summary",
-            agent_steps_json=json.dumps([{"kind": "agent_artifact", "payload": {"prompt": "secret"}}]),
-            retrieved_knowledge_json="[]",
-            response_messages_json=json.dumps([{"role": "system", "content": "secret"}]),
-            assessment_json=json.dumps({"privateMemoryKey": "secret"}),
-            created_at=datetime.now(),
-        )
-
-        class Rows:
-            def order_by(self, *_args):
-                return self
-
-            def limit(self, *_args):
-                return self
-
-            def all(self):
-                return [row]
-
-        class FakeDb:
-            def query(self, *_args):
-                return Rows()
-
-            def get(self, model, identifier):
-                return SimpleNamespace(username="student", public_id="session-1")
-
-        trace = ReportService(FakeDb()).agent_run_traces()[0].model_dump(mode="json")
-        serialized = json.dumps(trace, ensure_ascii=False)
-        self.assertEqual(trace["agentSteps"], [{"kind": "agent_artifact"}])
-        for field in ["originalInput", "responseMessages", "assessment", "secret", "prompt"]:
-            self.assertNotIn(field, serialized)
-
     def test_admin_conversation_masks_personal_identifiers(self):
-        session = SimpleNamespace(id=4, public_id="session-1", title="咨询")
+        session = SimpleNamespace(id=4, public_id="session-1", title="咨询 13800138000")
         rows = [
             SimpleNamespace(role="USER", content="电话 13800138000，邮箱 a@example.com", created_at=datetime.now()),
         ]
@@ -155,6 +120,80 @@ class AdminTraceViewTests(unittest.TestCase):
 
         self.assertNotIn("13800138000", conversation.messages[0].content)
         self.assertNotIn("a@example.com", conversation.messages[0].content)
+        self.assertEqual(conversation.title, "咨询 [已脱敏]")
+
+
+class ReportQueryTests(unittest.TestCase):
+    def setUp(self):
+        engine = create_engine("sqlite://")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        self.db = Session(engine)
+        self.addCleanup(self.db.close)
+        self.statements = []
+
+        @event.listens_for(engine, "before_cursor_execute")
+        def record_selects(_conn, _cursor, statement, *_args):
+            if statement.startswith("SELECT"):
+                self.statements.append(statement)
+
+        self.db.add_all([
+            UserAccount(id=1, username="student", display_name="Student", password_hash="unused"),
+            ChatSession(id=1, user_id=1, public_id="session-1", title="咨询"),
+        ])
+
+    def test_latest_reports_reads_related_fields_in_one_query(self):
+        for identifier in (1, 2):
+            self.db.add(PsychologicalReport(
+                user_id=identifier, session_id=identifier, content="咨询", intent="CONSULT",
+                emotion="NORMAL", emotion_score=0, risk_level="LOW", confidence=0.8, summary="咨询",
+            ))
+        self.db.commit()
+
+        reports = ReportService(self.db).latest_reports()
+
+        self.assertEqual(len(self.statements), 1)
+        self.assertEqual([(item.username, item.displayName, item.sessionId) for item in reports], [
+            ("", "", ""), ("student", "Student", "session-1"),
+        ])
+        self.assertEqual([item.username for item in ReportService(self.db).latest_reports(1)], ["student"])
+
+    def test_trace_reads_only_visible_fields_in_one_query(self):
+        self.db.add(AgentRunTrace(
+            user_id=1, session_id=1, intent="CONSULT", original_input="secret original input",
+            sanitized_input="masked input", memory_brief="private memory summary",
+            agent_steps_json=json.dumps([{"kind": "agent_artifact", "payload": {"prompt": "secret"}}]),
+            response_messages_json=json.dumps([{"role": "system", "content": "secret"}]),
+            assessment_json=json.dumps({"privateMemoryKey": "secret"}),
+        ))
+        self.db.commit()
+
+        trace = ReportService(self.db).agent_run_traces()[0].model_dump(mode="json")
+
+        self.assertEqual(len(self.statements), 1)
+        for field in ["original_input", "response_messages_json", "assessment_json"]:
+            self.assertNotIn(field, self.statements[0])
+        self.assertEqual(trace["agentSteps"], [{"kind": "agent_artifact"}])
+        self.assertEqual(trace["username"], "student")
+        self.assertEqual(trace["sessionId"], "session-1")
+        serialized = json.dumps(trace, ensure_ascii=False)
+        for field in ["originalInput", "responseMessages", "assessment", "secret", "prompt"]:
+            self.assertNotIn(field, serialized)
+
+    def test_trace_and_audit_reads_tolerate_malformed_stored_shapes(self):
+        self.db.add(AgentRunTrace(
+            user_id=1, session_id=1, intent="CONSULT", original_input="", sanitized_input="",
+            agent_steps_json='[null, {"step": 1, "agent": "SafetyAgent"}]',
+            retrieved_knowledge_json='{"unexpected": true}',
+        ))
+        self.db.add(ToolAuditRecord(tool_name="demo", status="SUCCESS", payload="null"))
+        self.db.commit()
+
+        service = ReportService(self.db)
+        trace = service.agent_run_traces()[0]
+        self.assertEqual(trace.agentSteps, [{"step": 1, "agent": "SafetyAgent"}])
+        self.assertEqual(trace.retrievedKnowledge, [])
+        self.assertEqual(service.tool_audits()[0].payload, {})
 
 
 class ChatMetaTests(unittest.IsolatedAsyncioTestCase):

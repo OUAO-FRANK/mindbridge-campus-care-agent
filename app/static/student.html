@@ -4,7 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MindBridge 学生端</title>
-  <link rel="stylesheet" href="/styles.css?v=student-premium-20260726">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
 </head>
 <body class="student-page">
   <header class="topbar">
@@ -87,7 +88,7 @@
         </div>
         <div class="session-state">
           <span class="session-dot"></span>
-          <span id="sessionBadge" class="pill">READY</span>
+          <span id="sessionBadge" class="pill" role="status">READY</span>
         </div>
       </div>
       <div class="student-trust-row" aria-label="对话特点">
@@ -109,14 +110,14 @@
       </div>
       <form id="chatForm" class="composer">
         <div class="composer-shell">
-          <textarea id="messageInput" maxlength="1000" placeholder="慢慢写，我在这里听着……" rows="3"></textarea>
+          <textarea id="messageInput" aria-label="消息" aria-describedby="keyboardHint" maxlength="1000" placeholder="慢慢写，我在这里听着……" rows="3"></textarea>
           <div class="composer-meta">
             <span>你的表达不需要完美</span>
             <span id="charCount">0 / 1000</span>
           </div>
         </div>
         <div class="composer-actions student-composer-actions">
-          <span class="keyboard-hint">Enter 换行 · 点击按钮发送</span>
+          <span id="keyboardHint" class="keyboard-hint">Enter 换行 · 点击按钮发送</span>
           <div>
             <button id="newSession" class="ghost" type="button">重新开始</button>
             <button id="sendButton" class="primary send-button" type="submit">发送消息 <span>↗</span></button>
@@ -126,6 +127,7 @@
     </section>
   </main>
 
-  <script src="/student.js?v=student-observability-20260816"></script>
+  <script src="/common.js"></script>
+  <script src="/student.js"></script>
 </body>
 </html>
