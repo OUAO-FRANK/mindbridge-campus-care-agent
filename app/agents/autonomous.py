@@ -23,11 +23,12 @@ from app.core.ports import ChatProvider, ShortTermMemory
 from app.schemas.dtos import AiMessage
 from app.services.agent_models import AgentModelRegistry
 from app.services.ai import PromptTemplates, has_consult_signal, has_high_risk_signal
-from app.services.assessment import PsychologicalAssessmentService
+from app.services.assessment import PsychologicalAssessmentService, hard_risk_assessment
+from app.services.knowledge import KnowledgeService
 
 if TYPE_CHECKING:
     from app.models.entities import ChatSession, UserAccount
-    from app.services.knowledge import KnowledgeService, SearchResult
+    from app.services.knowledge import SearchResult
     from app.services.memory import RedisShortTermMemoryStore
 
 
@@ -48,7 +49,6 @@ class AgentRuntimeServices:
     model_registry: AgentModelRegistry
     memory: ShortTermMemory
     private_memory: "AgentPrivateMemory"
-    knowledge: KnowledgeService
 
 
 class AgentPrivateMemory:
@@ -128,7 +128,7 @@ class UnderstandingAgent(BaseAutonomousAgent):
         return AgentDecision(False, reason="task does not need understanding")
 
     def act(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
-        intent = self._classify(board.model_input or board.user_input, board)
+        intent = IntentType.RISK if has_high_risk_signal(board.user_input) else self._classify(board.model_input, board)
         confidence = 0.92 if intent == IntentType.RISK else 0.78
         payload = {
             "intent": intent.value,
@@ -223,7 +223,9 @@ class SafetyAgent(BaseAutonomousAgent):
         return self._assess_risk(task, board)
 
     def _assess_risk(self, task: AgentTask, board: CollaborationBlackboard) -> AgentTurnResult:
-        assessment = PsychologicalAssessmentService(self.client()).assess(board.model_input or board.user_input, _context_history(board))
+        assessment = hard_risk_assessment(board.user_input)
+        if assessment is None:
+            assessment = PsychologicalAssessmentService(self.client()).assess(board.model_input, _context_history(board))
         payload = {
             "risk": assessment.risk.value,
             "emotion": assessment.emotion.value,
@@ -325,11 +327,15 @@ class ContextAgent(BaseAutonomousAgent):
     def decide(self, task: AgentTask, board: CollaborationBlackboard) -> AgentDecision:
         if board.latest_artifact("context"):
             return AgentDecision(False, reason="context artifact already exists")
+        if board.latest_artifact("risk") is None:
+            return AgentDecision(False, reason="waiting for safety assessment")
         risk = _risk_level(board)
+        if risk == RiskLevel.HIGH:
+            return AgentDecision(False, reason="high-risk response does not use external knowledge")
         intent = _intent(board)
         if AgentCapability.CONTEXT.value in task.required_capabilities:
             return AgentDecision(True, 0.86, "task explicitly asks for context")
-        if risk in {RiskLevel.MEDIUM, RiskLevel.HIGH} or intent in {IntentType.CONSULT, IntentType.RISK}:
+        if risk == RiskLevel.MEDIUM or intent in {IntentType.CONSULT, IntentType.RISK}:
             return AgentDecision(True, 0.82, "support path needs memory, RAG, and skill context")
         return AgentDecision(False, reason="context not necessary for current artifacts")
 
@@ -339,7 +345,7 @@ class ContextAgent(BaseAutonomousAgent):
 
         history = self._load_history()
         compacted_history, deterministic_brief = compact_history_for_prompt(history, self.services.settings, board.model_input)
-        memory_brief = self._summarize_memory(history, board.model_input, deterministic_brief)
+        memory_brief = deterministic_brief
         model_history = self._bounded_model_history([*compacted_history, AiMessage(role="user", content=board.model_input)])
         intent = _intent(board)
         risk = _risk_level(board)
@@ -348,8 +354,12 @@ class ContextAgent(BaseAutonomousAgent):
         query = ""
         skill_context = ""
         if intent != IntentType.CHAT or risk != RiskLevel.LOW:
-            query = self._rewrite_query(memory_brief, board.model_input)
-            retrieved = self.services.knowledge.retrieve(query, self.services.settings.knowledge_top_k)
+            query = board.model_input
+            if history and len(query.strip()) < 12:
+                previous = next((item.content for item in reversed(compacted_history) if item.role == "user"), "")
+                if previous:
+                    query = f"{query}\n{previous[:120]}"
+            retrieved = KnowledgeService(self.services.db, self.services.settings).retrieve(query)
             skill_context = MindBridgeSkillLibrary.response_skill_context(intent, risk, board.user_input)
         payload = {
             "memoryBrief": memory_brief,
@@ -392,29 +402,6 @@ class ContextAgent(BaseAutonomousAgent):
         if history:
             self.services.memory.replace(self.services.session.public_id, history)
         return history
-
-    def _rewrite_query(self, memory_brief: str, model_input: str) -> str:
-        try:
-            query = self.client().complete([
-                AiMessage(role="system", content=f"{self.profile.system_prompt}\n把学生输入改写成适合检索校园心理知识库的中文查询词，只输出查询词。"),
-                AiMessage(role="user", content=f"记忆摘要：\n{memory_brief}\n\n当前输入：\n{model_input}"),
-            ]).strip()
-            return (query or model_input)[:60]
-        except Exception:
-            return model_input[:60]
-
-    def _summarize_memory(self, history: list[AiMessage], current_input: str, fallback: str) -> str:
-        max_chars = max(120, self.services.settings.memory_summary_max_chars)
-        if not history:
-            return "无相关历史记忆。"
-        try:
-            summary = self.client().complete([
-                AiMessage(role="system", content=f"{self.profile.system_prompt}\n只输出 1-3 条中文记忆要点，不输出风险等级或诊断。"),
-                AiMessage(role="user", content=f"当前输入：\n{current_input}\n\n最近历史：\n{history[-12:]}"),
-            ]).strip()
-            return summary[:max_chars] or fallback
-        except Exception:
-            return fallback or "无相关历史记忆。"
 
     def _bounded_model_history(self, history: list[AiMessage]) -> list[AiMessage]:
         limit = max(2, self.services.settings.chat_history_limit * 2)

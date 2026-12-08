@@ -23,15 +23,9 @@ class PsychologicalAssessmentService:
         self.ai = ai
 
     def assess(self, text: str, history: list[AiMessage] | None = None) -> PsychologyAssessment:
-        if has_high_risk_signal(text):
-            return PsychologyAssessment(
-                EmotionLabel.HIGH_RISK,
-                4.0,
-                RiskLevel.HIGH,
-                0.95,
-                "检测到明确高风险表达",
-                "IMMEDIATE_HUMAN_HANDOFF",
-            )
+        hard_risk = hard_risk_assessment(text)
+        if hard_risk:
+            return hard_risk
         try:
             raw = self.ai.complete(PromptTemplates.psychology_prompt(history or [], text))
             start = raw.find("{")
@@ -52,6 +46,19 @@ class PsychologicalAssessmentService:
             return PsychologyAssessment(emotion, score, risk, confidence, data.get("summary", "模型评估结果"), action_required)
         except Exception:
             return heuristic(text)
+
+
+def hard_risk_assessment(text: str) -> PsychologyAssessment | None:
+    if not has_high_risk_signal(text):
+        return None
+    return PsychologyAssessment(
+        EmotionLabel.HIGH_RISK,
+        4.0,
+        RiskLevel.HIGH,
+        0.95,
+        "检测到明确高风险表达",
+        "IMMEDIATE_HUMAN_HANDOFF",
+    )
 
 
 def heuristic(text: str) -> PsychologyAssessment:

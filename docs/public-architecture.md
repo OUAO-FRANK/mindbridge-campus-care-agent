@@ -18,19 +18,21 @@ flowchart LR
 
 ### API layer
 
-Routes authenticate the request, enforce student/admin boundaries, validate request sizes, and return stable DTOs or SSE events. They do not own risk decisions or persistence workflows.
+Routes authenticate the request, enforce student/admin boundaries, validate request sizes, and return stable DTOs or SSE events. A synchronous worker prepares the turn before the response starts. After streaming, assistant-message persistence opens a short-lived database session.
 
 ### Application orchestration
 
-`MindBridgeAgentHarness` owns one chat turn: input sanitization, session resolution, runtime invocation, idempotent message/report/trace persistence, and tool planning. A client-provided `turnId` is reused for safe retries.
+`MindBridgeAgentHarness` owns input sanitization, session resolution, runtime invocation, message/report/trace persistence, and tool planning. A retry with the same `turnId` can recover its prior session. Reusing the identifier for a different message or session returns HTTP 409.
 
 ### Domain policies
 
-Safety hard guards run before model assessment. Tool governance authorizes Excel, case, and alert actions by risk level. Risk cases move through an explicit state machine and record acknowledgement/resolve notes.
+Safety hard guards evaluate the original input before model assessment. Confirmed high-risk turns bypass knowledge retrieval and stream a built-in safety response without a generation call. With the queue enabled, the application saves the report and attempts to enqueue follow-up work before streaming. It logs enqueue failures and retries the job insertion when the turn is retried.
 
 ### Infrastructure adapters
 
 AI providers, embedding, Redis, MCP, SQLAlchemy, Chroma, and Excel/email integrations remain replaceable adapters. `app/core/ports.py` documents the capability contracts used by the application layer.
+
+Knowledge imports commit the corpus revision with the chunk replacement. Each process caches the BM25 postings for a revision, so warm queries read a single revision row and score matching postings. The SQL corpus is authoritative. Chroma results with stale identifiers, source metadata or contents are discarded, and startup reconciles the persistent collection. Hybrid queries fuse rank positions before reranking and spread results across sources.
 
 ## Runtime semantics
 

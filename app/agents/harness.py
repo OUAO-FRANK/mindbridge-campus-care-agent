@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 
@@ -8,9 +9,9 @@ from sqlalchemy.orm import Session
 from app.agents.factory import create_agent_runtime
 from app.agents.result import AgentStep
 from app.core.config import Settings
-from app.core.enums import IntentType, MessageRole
+from app.core.enums import IntentType, MessageRole, RiskLevel
 from app.core.ports import ToolGateway
-from app.models.entities import ChatMessage, ChatSession, PsychologicalReport, UserAccount
+from app.models.entities import AgentRunTrace, ChatMessage, ChatSession, PsychologicalReport, UserAccount
 from app.schemas.dtos import AiMessage, ChatRequest
 from app.services.assessment import PsychologyAssessment
 from app.services.knowledge import SearchResult
@@ -19,6 +20,13 @@ from app.services.memory import RedisShortTermMemoryStore
 from app.services.privacy import PrivacySanitizer
 from app.services.tool_queue import ToolQueueService
 from app.services.trace import AgentTraceService
+
+
+logger = logging.getLogger(__name__)
+
+
+class TurnConflict(ValueError):
+    pass
 
 
 @dataclass
@@ -67,12 +75,24 @@ class MindBridgeAgentHarness:
         original_input = request.message.strip()
         model_input = self.privacy.sanitize(original_input)
         turn_id = request.turnId or uuid.uuid4().hex
-        session = self._resolve_session(user, request.sessionId, original_input)
+        session_id = request.sessionId
+        if request.turnId:
+            previous = self.db.query(AgentRunTrace).filter_by(user_id=user.id, turn_id=turn_id).first()
+            if previous is not None:
+                previous_session = self.db.get(ChatSession, previous.session_id)
+                if (
+                    previous.original_input != original_input or previous_session is None
+                    or (session_id and session_id != previous_session.public_id)
+                ):
+                    raise TurnConflict("This turnId already belongs to a different message or session.")
+                session_id = previous_session.public_id
+        session = self._resolve_session(user, session_id, original_input)
         agent_run = create_agent_runtime(self.db, self.settings).run(user, session, original_input, model_input)
         self.save_message(user, session, MessageRole.USER, original_input, turn_id)
 
         report = self._create_report(user, session, original_input, agent_run, turn_id)
         risk_level = report.risk_level if report is not None else None
+        report_id = report.id if report is not None else None
         trace = AgentTraceService(self.db).save_run(
             user=user,
             session=session,
@@ -81,9 +101,16 @@ class MindBridgeAgentHarness:
             sanitized_input=model_input,
             memory_brief=agent_run.memory_brief,
             agent_run=agent_run,
-            report_id=report.id if report is not None else None,
+            report_id=report_id,
         )
-        tool_plan = AgentToolPlan(report_id=report.id if report is not None else None, risk_level=risk_level)
+        trace_id = trace.id
+        if report_id is not None and self.settings.tool_queue_enabled:
+            try:
+                ToolQueueService(self.db, self.settings).enqueue_report(report_id, risk_level)
+            except Exception:
+                self.db.rollback()
+                logger.exception("Failed to enqueue work for report_id=%s", report_id)
+        tool_plan = AgentToolPlan(report_id=report_id, risk_level=risk_level)
         return AgentHarnessOutcome(
             session=session,
             turn_id=turn_id,
@@ -95,9 +122,9 @@ class MindBridgeAgentHarness:
             response_messages=agent_run.response_messages,
             agent_steps=agent_run.steps,
             retrieved_knowledge=agent_run.retrieved_knowledge,
-            report_id=report.id if report is not None else None,
+            report_id=report_id,
             tool_plan=tool_plan,
-            trace_id=trace.id,
+            trace_id=trace_id,
         )
 
     def save_assistant_message(self, user: UserAccount, session: ChatSession, content: str, turn_id: str | None = None) -> None:
@@ -107,8 +134,7 @@ class MindBridgeAgentHarness:
         if tool_plan.report_id is None:
             return []
         if self.settings.tool_queue_enabled:
-            ToolQueueService(self.db, self.settings).enqueue_report(tool_plan.report_id, tool_plan.risk_level)
-            return ["queued"]
+            return []
         return await self.tool_gateway.handle_report(tool_plan.report_id, tool_plan.risk_level)
 
     def save_message(self, user: UserAccount, session: ChatSession, role: MessageRole, content: str, turn_id: str | None = None) -> None:
@@ -144,14 +170,24 @@ class MindBridgeAgentHarness:
         return session
 
     def _create_report(self, user: UserAccount, session: ChatSession, text: str, agent_run, turn_id: str) -> PsychologicalReport | None:
-        if not agent_run.requires_report or agent_run.assessment is None:
-            return None
         existing = (
             self.db.query(PsychologicalReport)
             .filter(PsychologicalReport.user_id == user.id, PsychologicalReport.turn_id == turn_id)
             .first()
         )
+        assessment = agent_run.assessment
+        if not agent_run.requires_report or assessment is None:
+            return existing
         if existing is not None:
+            if assessment.risk == RiskLevel.HIGH and existing.risk_level != RiskLevel.HIGH.value:
+                existing.intent = agent_run.intent.value
+                existing.emotion = assessment.emotion.value
+                existing.emotion_score = assessment.emotion_score
+                existing.risk_level = assessment.risk.value
+                existing.confidence = assessment.confidence
+                existing.action_required = assessment.action_required
+                existing.summary = assessment.summary
+                self.db.commit()
             return existing
         report = PsychologicalReport(
             user_id=user.id,

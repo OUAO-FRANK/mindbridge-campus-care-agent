@@ -4,10 +4,11 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.agents.harness import TurnConflict
 from app.agents.factory import agent_framework_status
 from app.agents.event_driven_runtime import EventDrivenAgentRuntimeService
 from app.core.config import get_settings
-from app.core.database import get_db
+from app.core.database import get_db, session_scope
 from app.core.security import current_user, require_admin
 from app.models.entities import UserAccount
 from app.schemas.dtos import CaseActionRequest, KnowledgeIngestRequest, KnowledgeIngestResponse, ChatRequest, authority
@@ -37,15 +38,20 @@ def profile(user: Annotated[UserAccount, Depends(current_user)]):
 
 
 @router.post("/api/chat/stream")
-async def chat_stream(
+def chat_stream(
     request: ChatRequest,
     user: Annotated[UserAccount, Depends(current_user)],
     db: Annotated[Session, Depends(get_db)],
 ):
     if "ROLE_ADMIN" in user.roles:
         raise HTTPException(403, "管理员账号只能查看后台记录，不能发起学生对话。")
-    service = ChatService(db, get_settings())
-    return StreamingResponse(service.stream_chat(user, request), media_type="text/event-stream")
+    user_id = user.id
+    service = ChatService(db, get_settings(), session_factory=session_scope)
+    try:
+        outcome, session_id = service.prepare(user, request)
+    except TurnConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return StreamingResponse(service.stream_prepared(user_id, request, outcome, session_id), media_type="text/event-stream")
 
 
 @router.get("/api/agent/status")

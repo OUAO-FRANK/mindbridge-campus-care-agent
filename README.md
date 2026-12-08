@@ -1,10 +1,30 @@
-# MindBridge Campus Care Agent
+# MindBridge Campus Care
 
 校园心理支持智能体演示项目，展示 FastAPI、基于黑板的事件驱动多 Agent 协调、混合 RAG、风险安全策略、异步工具队列和管理员观察台。
 
 > 这是研究与演示项目，不是医疗诊断、危机干预或专业心理咨询服务。默认账号、数据库和邮件配置只适用于本地开发；生产部署必须关闭演示账号、替换所有默认凭据、使用 TLS，并由合规人员确定数据保留与人工处置流程。
 
 ![MindBridge 学生端](app/static/assets/mindbridge-campus-companion.png)
+
+## Windows 离线演示
+
+在仓库根目录使用 PowerShell。演示使用 SQLite、Mock AI 和本地 BM25，学生端与管理员端可通过首页进入。
+
+```powershell
+python -m venv .venv
+& .venv/Scripts/python.exe -m pip install -r requirements.txt
+$env:APP_ENV = "demo"
+$env:DEMO_USERS_ENABLED = "true"
+$env:AI_PROVIDER = "mock"
+$env:DATABASE_URL = "sqlite:///./mindbridge-demo.sqlite3"
+$env:REDIS_URL = ""
+$env:KNOWLEDGE_VECTOR_ENABLED = "false"
+$env:KNOWLEDGE_VECTOR_REQUIRED = "false"
+$env:ALERT_EMAIL_DELIVERY_MODE = "log"
+& .venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+```
+
+打开 [本地首页](http://127.0.0.1:8080)。演示账号为 `student / student123` 和 `admin / admin123`。Windows 上启用这版 Chroma 时请使用 64 位 Python 3.11 创建虚拟环境。
 
 ## 公开展示入口
 
@@ -36,11 +56,11 @@ DATABASE_URL=<non-default-database-url>
 - 学生端 SSE 流式聊天，前端可展示打字机式输出。
 - Basic Auth 登录，支持学生和管理员角色隔离。
 - 事件驱动多 Agent 协作 runtime：Coordinator、Understanding、Safety、Context、Response 通过共享黑板、任务认领和安全审查协作。
-- 动态路由 RAG：先判断 `CHAT / CONSULT / RISK`，普通问题不查知识库，咨询和风险场景才进入检索增强。
+- 动态路由先完成风险评估。普通聊天直接生成回复，咨询与中风险对话按需检索，确认高风险时发送内置的中英文安全回复。
 - Chroma 向量 RAG 知识库：支持 Markdown、txt、PDF 文件上传，自动切块，使用 `text-embedding-3-small` 写入向量库，并与 BM25 关键词召回融合后进入本地 reranker；向量不可用时保留本地 BM25 + 词面检索兜底。
 - 心理风险评估：高风险词典优先、LLM JSON 评估、关键词兜底。
 - 后台报告：记录情绪标签、情绪分数、风险等级、置信度和摘要，但学生端不展示后台评估结果。
-- 数据闭环：咨询/风险消息完整写入 MySQL，短期上下文写入 Redis，高风险消息写入 Excel 台账并通过邮件发送预警。
+- 数据闭环支持 MySQL 和 SQLite。高风险报告先写入数据库，默认在 SSE 开始前尝试持久化台账、个案和预警任务。任务入队失败时记录错误并继续发送安全回复，同一轮重试会补入队列。
 - 本地微调模型接入：支持通过 Ollama 加载 `mindbridge-qwen2.5-7b-ft-q4_k_m.gguf`。
 - OpenAI-compatible API 接入：也可切换到云端模型。
 - MCP 工具服务：暴露 Excel 报告写入和风险通知工具，后端高风险后处理通过 MCP client 调用这些工具。
@@ -67,7 +87,7 @@ Excel 台账：openpyxl
 工具协议：MCP
 ```
 
-说明：当前 Python 版只保留事件驱动多 Agent runtime，入口在 `app/agents/event_driven_runtime.py`。共享返回类型定义在 `app/agents/result.py`。RAG 默认使用 Chroma 本地持久化向量库做语义召回，同时用 BM25 做关键词召回，再融合并本地 rerank；未安装 Chroma、未配置 `OPENAI_API_KEY` 或向量服务异常时，会自动回退到本地 BM25 + `hybrid_score` reranker，避免演示环境中断。
+Agent runtime 的入口位于 `app/agents/event_driven_runtime.py`。共享返回类型定义在 `app/agents/result.py`。RAG 使用带版本号的 BM25 倒排索引，混合模式按倒数排名融合 Chroma 与 BM25 候选，再做本地重排和来源去重。可选向量服务不可用时回退到词面检索。
 
 ## 目录结构
 
@@ -234,7 +254,7 @@ mindbridge-qwen2.5-7b-ft:latest
 
 应用启动时会同步 `app/knowledge/*.md` 内置默认知识库到数据库。当前默认文档覆盖校园心理支持总则、风险等级策略、焦虑恐慌、情绪低落、睡眠作息、学业压力、考试季、人际关系、新生适应、咨询转介和隐私边界等主题；如果默认 md 内容发生变化，重启后对应来源会按当前切块规则刷新入库。
 
-知识库默认优先使用 Chroma 持久化向量库，embedding 由 OpenAI `text-embedding-3-small` 提供。查询时会同时取向量候选和 BM25 候选，按配置权重融合后进入本地 reranker。没有 `OPENAI_API_KEY`、缺少 `chromadb` 或向量调用失败时，会回退到本地 BM25 + `hybrid_score` reranker：
+混合检索使用 Chroma 的 `text-embedding-3-small` 语义候选及本地 BM25 候选。两路候选按配置权重做倒数排名融合，再进入本地重排。未配置 `OPENAI_API_KEY`、缺少 `chromadb` 或向量调用失败时，可回退到 BM25 与词面重排。
 
 ```env
 OPENAI_API_KEY=你的_API_Key
@@ -379,7 +399,7 @@ CHROMA_PERSIST_DIR=data/chroma
 CHROMA_COLLECTION_NAME=mindbridge_knowledge
 ```
 
-当 `KNOWLEDGE_VECTOR_REQUIRED=false` 时，缺少 API key 或 Chroma 不可用不会阻断聊天，系统会回退到本地 BM25 + `hybrid_score` reranker。若交付验收要求必须走 Chroma 向量检索，可设置 `KNOWLEDGE_VECTOR_REQUIRED=true`。
+当 `KNOWLEDGE_VECTOR_REQUIRED=false` 时，系统可回退到本地 BM25 与词面重排。需要强制使用 Chroma 时，设置 `KNOWLEDGE_VECTOR_REQUIRED=true`。
 
 ## 调用示例
 
@@ -416,7 +436,29 @@ curl -u admin:admin123 \
   http://127.0.0.1:8080/api/admin/knowledge
 ```
 
-追加知识库时，系统会同步写入 MySQL 分块和 Chroma 向量库；已有分块会在首次向量检索时自动补建 Chroma 索引。
+导入知识库会更新 SQL 分块和知识库版本。应用启动时创建版本表并校验 Chroma 索引，普通检索只接受与 SQL 分块一致的向量命中。修复向量索引也可使用管理端的重建入口。
+
+### 离线检索基准
+
+在内置 60 题、Top 4、SQLite 与纯 BM25 模式下，将原提交 `fb7013b` 与当前版本按同一来源标注重新计分。
+
+| 指标 | 原版 | 重构后 |
+| --- | ---: | ---: |
+| Recall@4 | 85.0% | 91.7% |
+| Precision@4 | 21.25% | 22.92% |
+| nDCG@4 | 0.736 | 0.759 |
+| 热检索 P95，34 个内置分块 | 38.31 ms | 1.06 ms |
+| 热检索 P95，额外加入 5,000 个合成干扰分块 | 555.05 ms | 1.46 ms |
+| 首次检索，含额外分块 | 401.88 ms | 316.43 ms |
+
+检索计时包含 SQL 查询和重排，评测数据使用公开的内置用例。延迟表覆盖本机离线检索，学生端端到端耗时还取决于模型、数据库和网络。自定义样本须用 `expectedSources` 标注至少一个来源。重复来源仅首次计为相关，`expectedTerms` 用于阅读用例。
+
+```powershell
+python -m app.rag_eval.benchmark --output target/retrieval-benchmark.json
+python -m app.rag_eval.benchmark --extra-chunks 5000 --rounds 1 --output target/retrieval-benchmark-large.json
+```
+
+混合召回参考 [Haystack 的倒数排名融合](https://docs.haystack.deepset.ai/docs/advanced-rag-agent)，来源级召回口径参考 [Ragas 的 ID 召回](https://docs.ragas.io/en/latest/concepts/metrics/available_metrics/context_recall/)。
 
 ## RAG 评测
 
